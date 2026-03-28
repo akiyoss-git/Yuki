@@ -1,0 +1,55 @@
+# Зависимости для модов Юки
+
+## 🔥 Hot Swap Модули
+
+### Обязательно
+
+```bash
+# Менеджер модулей и Plug & Play
+pip install watchdog
+```
+
+### Опционально
+
+```bash
+# XTTS v2 для смены голосов
+pip install TTS
+
+# Для воспроизведения звука в XTTS
+pip install playsound
+```
+
+---
+
+## 📦 Полный список
+
+| Пакет | Версия | Назначение |
+|-------|--------|------------|
+| `watchdog` | >=3.0 | Мониторинг папки mods/ |
+| `TTS` | >=0.21 | XTTS v2 синтез речи |
+| `playsound` | >=1.3 | Воспроизведение WAV |
+
+---
+
+## 🚀 Быстрая установка
+
+```bash
+# Активируй venv
+.\venv\Scripts\activate
+
+# Установи всё для модов
+pip install watchdog TTS playsound
+```
+
+---
+
+## ✅ Проверка
+
+```bash
+python -c "from watchdog.observers import Observer; print('watchdog OK')"
+python -c "from TTS.api import TTS; print('TTS OK')"
+```
+
+---
+
+*Теги: #зависимости #моды #xtts #watchdog*

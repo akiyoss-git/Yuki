@@ -1,0 +1,56 @@
+# Python
+__pycache__/
+*.py[cod]
+*.so
+*.egg-info/
+*.egg
+
+# Virtual environments
+venv/
+xtts-venv/
+ENV/
+.venv
+
+# IDE и инструменты
+.vscode/
+.idea/
+.claude/
+.qwen/
+*.swp
+*~
+
+# Дистрибутив (собирается локально)
+dist/
+build/
+
+# Ключи и конфиги с секретами
+yuki.conf
+tg_chat_id.txt
+.env
+.env.*
+
+# Личность (рабочий файл, у каждого свой)
+SOUL.md
+
+# Память (личные данные)
+memory/
+
+# Голоса (тяжёлые файлы)
+voices/
+
+# Логи и рантайм-стейт
+logs/
+*.log
+launch_state.json
+
+# Аудио файлы (тесты и т.п.)
+*.wav
+
+# Модели (слишком тяжёлые)
+models/
+*.npy
+*.npz
+
+# OS
+.DS_Store
+Thumbs.db
