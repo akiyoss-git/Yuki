@@ -108,15 +108,15 @@
 
 ## Текущие реализации
 
-| Сервер | Файл | Движок |
-|--------|------|--------|
-| XTTS v2 | `xtts_server.py` | Coqui TTS XTTS v2, голос Ферн |
+| Сервер | Репозиторий | Движок |
+|--------|-------------|--------|
+| XTTS v2 | `../tts_server/` | Coqui TTS XTTS v2, голос Ферн |
 
 ---
 
 ## Клиент (Юки)
 
-`services/xtts_client.py` — стандартный клиент, читает URL из `yuki.conf`:
+`services/tts_client.py` — универсальный клиент, читает URL из `yuki.conf`:
 
 ```toml
 [xtts_server]
