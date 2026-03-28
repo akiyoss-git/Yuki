@@ -1,0 +1,32 @@
+# yuki.conf — конфигурация Юки
+# Для настройки используй YukiConfigurer.exe
+
+[api]
+# API ключ для LLM (aitunnel, OpenAI и др.)
+llm_key = ""
+llm_base_url = "https://api.aitunnel.ru/v1/"
+llm_model = "gemini-3.1-flash-lite-preview"
+
+# Telegram бот — токен получить у @BotFather
+tg_token = ""
+# Telegram чат ID — свой можно узнать у @userinfobot
+tg_chat_id = 0
+
+[tts]
+# Движок синтеза речи: "pyttsx3" (встроенный Windows SAPI)
+engine = "pyttsx3"
+rate = 175
+volume = 0.9
+
+[stt]
+# Движок распознавания речи: "gemini"
+engine = "gemini"
+
+[memory]
+# Хранение памяти: "files" — в папке memory/ рядом с exe
+#                  "obsidian" — в указанном Obsidian vault
+backend = "files"
+obsidian_vault = ""
+
+[app]
+language = "ru"
