@@ -1,10 +1,9 @@
 """
-tts.py — синтез речи с поддержкой XTTS, Orpheus TTS и pyttsx3.
+tts.py — синтез речи.
 
 Приоритет:
-1. XTTS v2 (если сервер доступен на порту 8080) — высокое качество, голос Ферн
-2. Orpheus TTS (если сервер доступен на порту 5005)
-3. pyttsx3 (Windows SAPI) — fallback без эмоций
+1. TTS сервер на порту 8080 (Yuki TTS API) — качественно, с эмоциями
+2. pyttsx3 (Windows SAPI) — fallback
 
 Запускает отдельный worker-поток чтобы не блокировать UI.
 """
@@ -41,68 +40,36 @@ _q: queue.Queue = queue.Queue()
 _started: bool = False
 _lock = threading.Lock()
 
-# Движки
-_xtts_available: bool = False
-_orpheus_available: bool = False
+_tts_server_available: bool = False
 _pyttsx3_engine = None
 
 # ---------------------------------------------------------------------------
-# XTTS
+# TTS сервер (порт 8080)
 # ---------------------------------------------------------------------------
 
-def _init_xtts() -> bool:
-    global _xtts_available
+def _init_tts_server() -> bool:
+    global _tts_server_available
     try:
         from services import tts_client
         if tts_client.is_available():
-            _xtts_available = True
-            log.debug("[tts] XTTS доступен")
+            _tts_server_available = True
+            log.debug("[tts] сервер доступен (порт 8080)")
             return True
-        log.debug("[tts] XTTS недоступен")
+        log.debug("[tts] сервер недоступен (порт 8080)")
         return False
     except Exception as e:
-        log.debug(f"[tts] XTTS ошибка {e}")
+        log.debug(f"[tts] ошибка проверки сервера: {e}")
         return False
 
 
-def _speak_xtts(text: str, emotion: str = "neutral", on_start=None, on_done=None) -> bool:
-    if not _xtts_available:
+def _speak_server(text: str, emotion: str = "neutral", on_start=None, on_done=None) -> bool:
+    if not _tts_server_available:
         return False
     try:
         from services import tts_client
         return tts_client.speak(text, emotion=emotion, on_start=on_start, on_done=on_done)
     except Exception as e:
-        log.debug(f"[tts] XTTS ошибка синтеза {e}")
-        return False
-
-
-# ---------------------------------------------------------------------------
-# Orpheus TTS
-# ---------------------------------------------------------------------------
-
-def _init_orpheus() -> bool:
-    global _orpheus_available
-    try:
-        from services import orpheus_client
-        if orpheus_client.is_available():
-            _orpheus_available = True
-            log.debug("[tts] Orpheus TTS доступен")
-            return True
-        log.debug("[tts] Orpheus TTS недоступен")
-        return False
-    except Exception as e:
-        log.debug(f"[tts] Orpheus TTS ошибка {e}")
-        return False
-
-
-def _speak_orpheus(text: str, emotion: str = "neutral", on_start=None, on_done=None) -> bool:
-    if not _orpheus_available:
-        return False
-    try:
-        from services import orpheus_client
-        return orpheus_client.speak(text, emotion=emotion, on_start=on_start, on_done=on_done)
-    except Exception as e:
-        log.debug(f"[tts] Orpheus ошибка синтеза {e}")
+        log.debug(f"[tts] ошибка синтеза через сервер: {e}")
         return False
 
 
@@ -142,10 +109,10 @@ def _init_pyttsx3() -> bool:
         _pyttsx3_engine.setProperty("voice", 0)
         _pyttsx3_engine.setProperty("rate", _RATE)
         _pyttsx3_engine.setProperty("volume", _VOLUME / 100.0)
-        log.debug("[tts] pyttsx3: движок запущен")
+        log.debug("[tts] pyttsx3 запущен")
         return True
     except Exception as e:
-        log.debug(f"[tts] pyttsx3: ошибка {e}")
+        log.debug(f"[tts] pyttsx3 ошибка: {e}")
         return False
 
 
@@ -158,7 +125,7 @@ def _speak_pyttsx3(text: str) -> bool:
         _pyttsx3_engine.runAndWait()
         return True
     except Exception as e:
-        log.debug(f"[tts] pyttsx3: ошибка синтеза {e}")
+        log.debug(f"[tts] pyttsx3 ошибка синтеза: {e}")
         return False
 
 
@@ -167,9 +134,7 @@ def _speak_pyttsx3(text: str) -> bool:
 # ---------------------------------------------------------------------------
 
 def _worker():
-    _init_xtts()
-    if not _xtts_available:
-        _init_orpheus()
+    _init_tts_server()
 
     while True:
         item = _q.get()
@@ -178,17 +143,8 @@ def _worker():
 
         text, on_done, emotion, on_start = item
 
-        success = False
-
-        if _xtts_available:
-            success = _speak_xtts(text, emotion, on_start=on_start, on_done=on_done)
-            if success:
-                continue
-
-        if _orpheus_available:
-            success = _speak_orpheus(text, emotion, on_start=on_start, on_done=on_done)
-            if success:
-                continue
+        if _speak_server(text, emotion, on_start=on_start, on_done=on_done):
+            continue
 
         # pyttsx3 fallback
         if on_start:
@@ -197,7 +153,6 @@ def _worker():
             except Exception:
                 pass
         _speak_pyttsx3(text)
-
         if on_done:
             try:
                 on_done()
@@ -216,15 +171,7 @@ def start() -> None:
 
 def speak(text: str, on_done: Optional[Callable] = None, emotion: str = "neutral",
           on_start: Optional[Callable] = None) -> None:
-    """
-    Поставить текст в очередь на озвучку. Неблокирующий.
-
-    Args:
-        text: Текст для синтеза (может содержать теги <laugh>, <sigh> и т.д.)
-        on_done: Callback после завершения
-        emotion: Эмоция (neutral, happy, annoyed, etc.)
-        on_start: Callback когда аудио начинает воспроизводиться
-    """
+    """Поставить текст в очередь на озвучку. Неблокирующий."""
     if not text:
         if on_start:
             on_start()
@@ -241,13 +188,7 @@ def speak(text: str, on_done: Optional[Callable] = None, emotion: str = "neutral
     _q.put((text, on_done, emotion, on_start))
 
 
-def is_fish_speech_available() -> bool:
-    return _orpheus_available
-
-
 def get_current_tts_engine() -> str:
-    if _xtts_available:
-        return "XTTS v2"
-    if _orpheus_available:
-        return "Orpheus TTS"
+    if _tts_server_available:
+        return "TTS Server (port 8080)"
     return "pyttsx3 (SAPI)"
