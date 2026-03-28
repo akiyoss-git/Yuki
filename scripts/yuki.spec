@@ -2,15 +2,48 @@
 """
 PyInstaller spec for Yuki thin launchers.
 Uses runpy to avoid bundling app code — all app logic lives in lib/.
-Hidden imports cover the full stdlib chain that runpy hides from analysis.
+Third-party deps are bundled into Yuki.exe; Configurer/ModManager only need stdlib.
 """
 import sys
 from pathlib import Path
+from PyInstaller.utils.hooks import collect_all, collect_submodules, collect_data_files
 
 ROOT = Path(SPECPATH).parent  # project root
 
-# All stdlib modules that the app's import chain needs but PyInstaller misses
-# because runpy hides transitive imports from static analysis.
+# ---------------------------------------------------------------------------
+# Collect third-party packages for Yuki.exe
+# ---------------------------------------------------------------------------
+
+def _collect(*packages):
+    datas, binaries, hiddenimports = [], [], []
+    for pkg in packages:
+        d, b, h = collect_all(pkg)
+        datas      += d
+        binaries   += b
+        hiddenimports += h
+    return datas, binaries, hiddenimports
+
+yuki_datas, yuki_binaries, yuki_third_party = _collect(
+    "PIL",
+    "openai",
+    "requests",
+    "sounddevice",
+    "soundfile",
+    "numpy",
+    "keyboard",
+    "pyttsx3",
+    "telegram",
+    "watchdog",
+)
+
+# pywin32 — pyttsx3 needs win32com, win32api, pywintypes
+yuki_third_party += collect_submodules("win32com")
+yuki_third_party += collect_submodules("win32api")
+yuki_third_party += ["pywintypes", "win32api", "win32con", "win32com",
+                      "win32com.client", "win32com.shell"]
+yuki_datas += collect_data_files("win32com")
+
+# Stdlib hidden imports (runpy hides transitive imports from static analysis)
 STDLIB_HIDDEN = [
     # --- GUI ---
     "tkinter", "tkinter.ttk", "tkinter.messagebox",
@@ -70,31 +103,30 @@ STDLIB_HIDDEN = [
     "sys", "builtins", "site",
     "platform", "locale", "gettext",
     "argparse", "getopt", "configparser",
-    "readline", "rlcompleter",
     "encodings", "encodings.utf_8", "encodings.utf_16",
     "encodings.cp1251", "encodings.cp1252", "encodings.ascii",
     "encodings.latin_1",
-    # --- sqlite (telegram uses it) ---
+    # --- sqlite ---
     "sqlite3", "sqlite3.dbapi2",
-    # --- audio (ears.ymf) ---
+    # --- audio ---
     "wave", "audioop", "sunau", "aifc", "chunk",
-    "sndhdr", "ossaudiodev",
 ]
 
 # -----------------------------------------------------------------------
-# Yuki.exe
+# Yuki.exe — bundles all third-party deps
 # -----------------------------------------------------------------------
 yuki_a = Analysis(
     [str(ROOT / "scripts" / "launcher_yuki.py")],
     pathex=[str(ROOT)],
-    binaries=[],
-    datas=[],
-    hiddenimports=STDLIB_HIDDEN,
+    binaries=yuki_binaries,
+    datas=yuki_datas,
+    hiddenimports=STDLIB_HIDDEN + yuki_third_party,
     hookspath=[],
     hooksconfig={"matplotlib": {"backends": "no"}},
     runtime_hooks=[],
     excludes=["torch", "torchaudio", "onnxruntime", "tensorflow",
-              "pandas", "matplotlib", "PIL._imaging"],
+              "pandas", "matplotlib", "scipy", "sklearn",
+              "huggingface_hub", "transformers", "tokenizers"],
     noarchive=False,
 )
 yuki_pyz = PYZ(yuki_a.pure)
@@ -117,7 +149,7 @@ yuki_exe = EXE(
 )
 
 # -----------------------------------------------------------------------
-# YukiConfigurer.exe
+# YukiConfigurer.exe — only tkinter + stdlib
 # -----------------------------------------------------------------------
 cfg_a = Analysis(
     [str(ROOT / "scripts" / "launcher_configurer.py")],
@@ -149,7 +181,7 @@ cfg_exe = EXE(
 )
 
 # -----------------------------------------------------------------------
-# YukiModManager.exe
+# YukiModManager.exe — only tkinter + stdlib
 # -----------------------------------------------------------------------
 mgr_a = Analysis(
     [str(ROOT / "scripts" / "launcher_modmanager.py")],

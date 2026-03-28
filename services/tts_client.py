@@ -2,12 +2,14 @@
 TTS Client — синтез речи через локальный TTS сервер (порт 8080).
 
 Работает с любым сервером, реализующим Yuki TTS API (см. TTS_API.md).
+Использует /tts/stream для минимальной задержки: аудио играет пока XTTS генерирует.
 """
 
-import io
 import threading
-import queue
+import time
 from typing import Optional, Callable
+
+import numpy as np
 
 from core import log
 from config import _conf as _app_conf
@@ -18,6 +20,10 @@ from config import _conf as _app_conf
 
 _xtts_conf = _app_conf.get("xtts_server", {})
 XTTS_URL = _xtts_conf.get("url", "http://127.0.0.1:8080")
+
+# Сколько секунд аудио буферируем перед началом воспроизведения
+# (чтобы не было заиканий при медленной генерации)
+_PREBUFFER_SEC = 0.4
 
 
 # ---------------------------------------------------------------------------
@@ -34,44 +40,98 @@ def is_available() -> bool:
         return False
 
 
-def _synthesize(text: str, emotion: str = "neutral") -> Optional[bytes]:
-    try:
-        import requests
-        resp = requests.post(
-            f"{XTTS_URL}/tts",
-            json={"text": text, "emotion": emotion},
-            timeout=60,
-        )
-        if resp.ok and resp.content:
-            return resp.content
-        log.debug(f"[xtts] ошибка синтеза: {resp.status_code} {resp.text[:100]}")
-        return None
-    except Exception as e:
-        log.debug(f"[xtts] ошибка синтеза: {e}")
-        return None
-
-
 def speak(text: str, emotion: str = "neutral",
           on_start: Optional[Callable] = None,
           on_done: Optional[Callable] = None) -> bool:
+    """Стриминговое воспроизведение: аудио начинает играть до конца генерации."""
     try:
+        import requests
         import sounddevice as sd
-        import soundfile as sf
 
-        wav_bytes = _synthesize(text, emotion)
-        if not wav_bytes:
+        resp = requests.post(
+            f"{XTTS_URL}/tts/stream",
+            json={"text": text, "emotion": emotion},
+            stream=True,
+            timeout=60,
+        )
+        if not resp.ok:
+            log.debug(f"[xtts] stream ошибка: {resp.status_code} {resp.text[:100]}")
             return False
 
-        audio, sr = sf.read(io.BytesIO(wav_bytes))
+        sample_rate = int(resp.headers.get("X-Sample-Rate", 24000))
+        prebuffer_samples = int(_PREBUFFER_SEC * sample_rate)
 
+        # Буфер и синхронизация
+        buf = np.array([], dtype=np.float32)
+        buf_lock = threading.Lock()
+        http_done = threading.Event()
+        playback_done = threading.Event()
+        started = False
+
+        def _fetch():
+            nonlocal buf
+            try:
+                for chunk in resp.iter_content(chunk_size=8192):
+                    if chunk:
+                        samples = np.frombuffer(chunk, dtype=np.float32)
+                        with buf_lock:
+                            buf = np.concatenate((buf, samples))
+            except Exception as e:
+                log.debug(f"[xtts] ошибка чтения потока: {e}")
+            finally:
+                http_done.set()
+
+        fetch_thread = threading.Thread(target=_fetch, daemon=True)
+        fetch_thread.start()
+
+        # Ждём пока наберётся prebuffer или HTTP закончится
+        while not http_done.is_set():
+            with buf_lock:
+                ready = len(buf) >= prebuffer_samples
+            if ready:
+                break
+            time.sleep(0.02)
+
+        with buf_lock:
+            if len(buf) == 0:
+                log.debug("[xtts] пустой стрим")
+                return False
+
+        # on_start — вызываем перед началом воспроизведения
         if on_start:
             try:
                 on_start()
             except Exception:
                 pass
 
-        sd.play(audio, sr)
-        sd.wait()
+        def _audio_callback(outdata, frames, time_info, status):
+            nonlocal buf
+            with buf_lock:
+                available = len(buf)
+                if available >= frames:
+                    outdata[:, 0] = buf[:frames]
+                    buf = buf[frames:]
+                elif available > 0:
+                    outdata[:available, 0] = buf
+                    outdata[available:, 0] = 0.0
+                    buf = np.array([], dtype=np.float32)
+                    if http_done.is_set():
+                        raise sd.CallbackStop()
+                else:
+                    outdata[:, 0] = 0.0
+                    if http_done.is_set():
+                        raise sd.CallbackStop()
+
+        with sd.OutputStream(
+            samplerate=sample_rate,
+            channels=1,
+            dtype="float32",
+            callback=_audio_callback,
+            finished_callback=playback_done.set,
+        ):
+            playback_done.wait(timeout=120)
+
+        fetch_thread.join(timeout=5)
 
         if on_done:
             try:

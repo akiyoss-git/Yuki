@@ -171,19 +171,46 @@ def _listen_loop(api):
 
     _register_ptt(api)
 
-    try:
-        with sd.InputStream(
-            device=device,
-            samplerate=dev_rate,
+    def _try_open(dev, rate):
+        bs = int(rate * _CHUNK_SEC)
+        stream = sd.InputStream(
+            device=dev,
+            samplerate=rate,
             channels=1,
             dtype="float32",
-            blocksize=blocksize,
+            blocksize=bs,
             callback=callback,
-        ):
-            log.debug("[ears] PTT готов — удерживай Ctrl+Space")
-            _stop_event.wait()
+        )
+        stream.start()
+        return stream
+
+    # Пробуем найденное устройство, при ошибке — системный микрофон
+    stream = None
+    try:
+        stream = _try_open(device, dev_rate)
     except Exception as e:
-        log.debug(f"[ears] ошибка потока: {e}")
+        if device is not None:
+            log.debug(f"[ears] устройство idx={device} недоступно ({e}), fallback на системное")
+            try:
+                info = sd.query_devices(kind="input")
+                device, dev_rate = None, int(info["default_samplerate"])
+                stream = _try_open(device, dev_rate)
+            except Exception as e2:
+                log.debug(f"[ears] ошибка потока: {e2}")
+        else:
+            log.debug(f"[ears] ошибка потока: {e}")
+
+    if stream is None:
+        with _lock:
+            _running = False
+        return
+
+    try:
+        log.debug("[ears] PTT готов — удерживай Ctrl+Space")
+        _stop_event.wait()
+    finally:
+        stream.stop()
+        stream.close()
 
     log.debug("[ears] остановлен")
     with _lock:

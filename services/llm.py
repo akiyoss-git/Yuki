@@ -30,7 +30,7 @@ from config import (
 
 MEMORY_UPDATE_EVERY = 8
 
-_client = openai.OpenAI(api_key=API_KEY, base_url=BASE_URL)
+_client = openai.OpenAI(api_key=API_KEY, base_url=BASE_URL, timeout=40.0)
 
 
 def _llm(messages: list, max_tokens: int, temperature: float) -> tuple[str, int, int]:

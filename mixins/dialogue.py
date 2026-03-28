@@ -248,7 +248,7 @@ class DialogueMixin:
             phrase = text or "Угу."
             em  = emotion or "neutral"
             shy = "shy" if em in SHY_EMOTIONS else "not shy"
-            self.root.after(0, lambda: self._show_phrase(phrase, em, shy, text2=t2, emotion2=e2, speak=True))
+            self.root.after(0, lambda: self._show_phrase(phrase, em, shy, text2=t2, emotion2=e2))
             full = phrase
             if t2:
                 full += " " + t2

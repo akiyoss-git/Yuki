@@ -19,7 +19,6 @@ from config import (
     PHRASE_INTERVAL_MIN, PHRASE_INTERVAL_MAX,
     TWO_PHRASE_CHANCE, PRAISE_CHANCE, MUSIC_COMMENT_CHANCE,
     WEATHER_COMMENT_CHANCE,
-    EMOTION_DURATION_MS,
     DIALOGUE_INIT_CHANCE,
     SCREENSHOT_CHANCE, SCREENSHOT_CONTEXTS,
 )
@@ -122,8 +121,7 @@ class PhrasesMixin:
         self._show_phrase(text, emotion)
 
     def _show_phrase(self, text: str, emotion: str, shy_level: str = "not shy",
-                     text2: Optional[str] = None, emotion2: Optional[str] = None,
-                     speak: bool = False) -> None:
+                     text2: Optional[str] = None, emotion2: Optional[str] = None) -> None:
         self._cancel_emotion_reset()
         shy = "shy" if emotion in SHY_EMOTIONS else shy_level
         if emotion in SHY_EMOTIONS and random.random() < VERY_SHY_CHANCE:
@@ -133,45 +131,34 @@ class PhrasesMixin:
             self.root.after(350, lambda: self._do_blink(self._SQUINT_MS))
 
         def _on_tts_start():
-            self.root.after(0, lambda: self.bubble.show(text))
+            self.bubble.show(text)
 
         def _on_tts_done():
             if self._emotion_job:
                 self.root.after_cancel(self._emotion_job)
                 self._emotion_job = None
-
-            def _show_next():
-                self.bubble.cancel_hide()
-                self.bubble.hide()
-                if text2 and emotion2:
-                    self._show_second(text2, emotion2)
-                    tts.speak(text2, emotion=emotion2,
-                              on_start=lambda: self.root.after(0, lambda: self.bubble.show(text2)))
-                else:
-                    self._set_emotion("neutral", "not shy")
-
-            # Держим первую фразу видимой ещё 2с после окончания TTS
-            self._emotion_job = self.root.after(2000, _show_next)
-
-        if speak:
             self.bubble.cancel_hide()
-            tts.speak(text,
-                      on_start=lambda: self.root.after(0, _on_tts_start),
-                      on_done=lambda: self.root.after(0, _on_tts_done),
-                      emotion=emotion)
-        else:
-            # Авто-фразы: синхронизируем пузырь с аудио
-            tts.speak(text, emotion=emotion,
-                      on_start=lambda: self.root.after(0, _on_tts_start),
-                      on_done=lambda: self.root.after(0, _on_tts_done))
+            self.bubble.hide()
+            if text2 and emotion2:
+                self._show_second_emotion(emotion2)
+                tts.speak(text2, emotion=emotion2,
+                          on_start=lambda: self.root.after(0, lambda: self.bubble.show(text2)),
+                          on_done=lambda: self.root.after(0, lambda: (
+                              self.bubble.cancel_hide(),
+                              self.bubble.hide(),
+                              self._set_emotion("neutral", "not shy"),
+                          )))
+            else:
+                self._set_emotion("neutral", "not shy")
 
-    def _show_second(self, text: str, emotion: str) -> None:
+        self.bubble.cancel_hide()
+        tts.speak(text, emotion=emotion,
+                  on_start=lambda: self.root.after(0, _on_tts_start),
+                  on_done=lambda: self.root.after(0, _on_tts_done))
+
+    def _show_second_emotion(self, emotion: str) -> None:
         shy = "shy" if emotion in SHY_EMOTIONS else "not shy"
         self._set_emotion(emotion, shy)
-        self.bubble.show(text)
-        self._emotion_job = self.root.after(
-            EMOTION_DURATION_MS, lambda: self._set_emotion("neutral", "not shy")
-        )
 
     def _startup_greeting(self) -> None:
         self._llm_busy = True

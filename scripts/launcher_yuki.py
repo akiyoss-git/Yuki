@@ -8,7 +8,6 @@ import sys
 from pathlib import Path
 
 base = Path(sys.executable).parent
-sys.path.insert(0, str(base / "lib" / "site-packages"))
 sys.path.insert(0, str(base / "lib"))
 
 runpy.run_module("mascot", run_name="__main__", alter_sys=True)
