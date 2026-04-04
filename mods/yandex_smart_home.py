@@ -44,25 +44,55 @@ CONFIG_FILE = Path(__file__).parent / ".yandex_smart_home.json"
 CACHE_FILE = Path(__file__).parent / ".ysh_cache.json"
 CACHE_TTL = 30  # секунд до обновления кэша устройств
 
-# Алиасы устройств (пользователь может настроить под себя)
+# Алиасы устройств — русские И английские ключевые слова
+# Яндекс.УД называет устройства по-русски, поэтому русские слова обязательны
 DEVICE_ALIASES = {
-    "свет": ["light", "lamp", "led"],
-    "люстра": ["chandelier", "ceiling"],
-    "бра": ["sconce", "wall"],
-    "торшер": ["floor_lamp"],
-    "подсветка": ["strip", "backlight", "ambient"],
-    "розетка": ["socket", "plug"],
-    "чайник": ["kettle"],
-    "кондиционер": ["conditioner", "ac", "climate"],
-    "обогреватель": ["heater"],
-    "увлажнитель": ["humidifier"],
-    "очиститель": ["purifier"],
-    "пылесос": ["vacuum", "robot"],
-    "телевизор": ["tv", "television"],
-    "колонка": ["speaker", "station"],
-    "шторы": ["curtain", "cover"],
-    "замок": ["lock"],
+    "свет": ["light", "lamp", "led", "свет", "лампа", "лампочка", "люстра", "светильник", "освещение", "лента"],
+    "люстра": ["chandelier", "ceiling", "люстра", "светильник"],
+    "бра": ["sconce", "wall", "бра"],
+    "торшер": ["floor_lamp", "торшер"],
+    "подсветка": ["strip", "backlight", "ambient", "подсветка", "лента", "rgb"],
+    "розетка": ["socket", "plug", "розетка"],
+    "чайник": ["kettle", "чайник"],
+    "кондиционер": ["conditioner", "ac", "climate", "кондиционер", "сплит"],
+    "обогреватель": ["heater", "обогреватель", "конвектор"],
+    "увлажнитель": ["humidifier", "увлажнитель"],
+    "очиститель": ["purifier", "очиститель"],
+    "пылесос": ["vacuum", "robot", "пылесос", "робот"],
+    "телевизор": ["tv", "television", "телевизор"],
+    "колонка": ["speaker", "station", "колонка"],
+    "шторы": ["curtain", "cover", "шторы", "штора", "жалюзи"],
+    "замок": ["lock", "замок"],
 }
+
+# Цвета: (HSV-значение, [алиасы на русском — стемы и полные слова])
+# Стем покрывает все падежи: "красн" → красный/красного/красным/красная/красным
+_COLORS: list[tuple[dict, list[str]]] = [
+    ({"h": 0,   "s": 100, "v": 100}, ["красн", "алый", "алом", "алым", "кровав", "рубин", "алая"]),
+    ({"h": 30,  "s": 100, "v": 100}, ["оранжев", "оранж"]),
+    ({"h": 55,  "s": 100, "v": 100}, ["жёлт", "желт", "золот", "лимонн", "лимон"]),
+    ({"h": 120, "s": 100, "v": 100}, ["зелён", "зелен", "салатов", "изумрудн", "лаймов", "лайм"]),
+    ({"h": 180, "s": 100, "v": 100}, ["бирюз", "циан", "мятн"]),
+    ({"h": 200, "s": 100, "v": 100}, ["голуб", "небесн"]),
+    ({"h": 240, "s": 100, "v": 100}, ["синий", "синего", "синим", "синяя", "синей", "тёмно-голуб", "темно-голуб", "темно синий", "тёмно синий"]),
+    ({"h": 280, "s": 100, "v": 100}, ["фиолет", "пурпурн", "лилов"]),
+    ({"h": 310, "s": 100, "v": 100}, ["розов", "пинк", "розовеньк"]),
+    ({"h": 0,   "s": 0,   "v": 100}, ["бел", "белоснежн"]),
+    ({"h": 0,   "s": 0,   "v": 20},  ["чёрн", "черн"]),
+    ({"h": 40,  "s": 30,  "v": 100}, ["тёпл", "тепл", "теплый бел", "тёплый бел"]),
+    ({"h": 210, "s": 10,  "v": 100}, ["холодн", "холодный бел", "дневн"]),
+]
+
+
+def _find_color(text: str) -> tuple[Optional[dict], Optional[str]]:
+    """Ищет цвет в тексте по алиасам. Возвращает (hsv_dict, найденный_алиас) или (None, None)."""
+    t = text.lower()
+    for hsv, aliases in _COLORS:
+        for alias in aliases:
+            if alias in t:
+                return hsv, alias
+    return None, None
+
 
 # Словарь эмоций для разных типов устройств
 DEVICE_EMOTIONS = {
@@ -199,6 +229,11 @@ class YandexSmartHomeAPI:
         devices = self.get_devices()
         keywords = DEVICE_ALIASES.get(alias, [alias])
 
+        # Debug: показываем что ищем и что есть
+        all_names = [f"{d.get('name','')} (комната: {d.get('room_name','')})" for d in devices]
+        log.debug(f"[ysh] find_device_by_alias('{alias}') keywords={keywords}")
+        log.debug(f"[ysh] устройства в доме: {all_names}")
+
         for device in devices:
             name = device.get("name", "").lower()
             room = device.get("room_name", "").lower()
@@ -206,7 +241,10 @@ class YandexSmartHomeAPI:
 
             for kw in keywords:
                 if kw.lower() in combined:
+                    log.debug(f"[ysh] совпадение: '{kw}' в '{combined}'")
                     return device
+
+        log.debug(f"[ysh] устройство для '{alias}' не найдено")
         return None
 
     def find_device_by_name(self, name: str) -> Optional[dict]:
@@ -229,7 +267,8 @@ def _load_config() -> Optional[dict]:
     if not CONFIG_FILE.exists():
         return None
     try:
-        return json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+        # utf-8-sig автоматически обрабатывает BOM (если файл открыт через Notepad)
+        return json.loads(CONFIG_FILE.read_text(encoding="utf-8-sig"))
     except Exception as e:
         log.debug(f"[ysh] ошибка загрузки конфига: {e}")
         return None
@@ -293,22 +332,7 @@ def _handle_command(text: str, api) -> bool:
         return False
 
     t = text.strip().lower()
-
-    COLORS = {
-        "красн":    {"h": 0,    "s": 100, "v": 100},
-        "оранжев":  {"h": 30,   "s": 100, "v": 100},
-        "жёлт":     {"h": 55,   "s": 100, "v": 100},
-        "желт":     {"h": 55,   "s": 100, "v": 100},
-        "зелён":    {"h": 120,  "s": 100, "v": 100},
-        "зелен":    {"h": 120,  "s": 100, "v": 100},
-        "голуб":    {"h": 190,  "s": 100, "v": 100},
-        "син":      {"h": 240,  "s": 100, "v": 100},
-        "фиолет":   {"h": 280,  "s": 100, "v": 100},
-        "розов":    {"h": 300,  "s": 100, "v": 100},
-        "бел":      {"h": 0,    "s": 0,   "v": 100},
-        "тёпл":     {"h": 40,   "s": 30,  "v": 100},
-        "тепл":     {"h": 40,   "s": 30,  "v": 100},
-    }
+    log.debug(f"[ysh] on_message: '{t}'")
 
     # --- Включить / выключить ------------------------------------------------
     m = re.search(r"(включи|выключи|отключи)\s+(?P<what>.+)", t)
@@ -318,15 +342,10 @@ def _handle_command(text: str, api) -> bool:
         is_on = action_word == "включи"
 
         # Проверяем есть ли указание цвета: "включи свет красным"
-        color_hsv = None
-        color_name = None
-        for cname, hsv in COLORS.items():
-            if cname in what:
-                color_hsv = hsv
-                color_name = cname
-                # Убираем цвет из what чтобы найти устройство
-                what = what.replace(cname, "").replace("ым", "").replace("им", "").replace("ий", "").strip()
-                break
+        color_hsv, color_name = _find_color(what)
+        if color_hsv:
+            # Убираем найденный алиас из строки чтобы найти устройство
+            what = what.replace(color_name, "").strip()
 
         # Ищем устройство
         device = _ysh_api.find_device_by_name(what)
@@ -446,14 +465,7 @@ def _handle_command(text: str, api) -> bool:
                 light = _ysh_api.find_device_by_alias("люстра")
 
         if light:
-            # Ищем совпадение цвета
-            hsv = None
-            matched_color = None
-            for name, val in COLORS.items():
-                if name in color_text:
-                    hsv = val
-                    matched_color = name
-                    break
+            hsv, matched_color = _find_color(color_text)
 
             if hsv:
                 action = {

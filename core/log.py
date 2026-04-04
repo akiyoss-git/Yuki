@@ -3,40 +3,43 @@
 Log files: logs/{type}/{type}.log
 Rotation:  at 1000 lines → {type}.log.0 → {type}.log.1 → {type}.log.2
 """
+
 import datetime
 from pathlib import Path
 
 from config import LOGS_DIR as _LOG_DIR
+
 _MAX_LINES = 1000
-_MAX_BACKS = 3   # keeps .0 .1 .2
+_MAX_BACKS = 3  # keeps .0 .1 .2
 
 # in-memory line counters per type (populated lazily)
 _counters: dict[str, int] = {}
 
 # tag (first word inside []) → log type folder/file name
 _TYPE_MAP: dict[str, str] = {
-    "llm":       "llm",
-    "memory":    "llm",
-    "music":     "music",
-    "obsidian":  "music",
-    "watch":     "watch",
-    "playing":   "watch",
-    "pomo":      "pomo",
-    "hotkey":    "hotkey",
-    "tg":        "tg",
-    "reminder":  "reminder",
-    "sleep":     "away",
-    "away":      "away",
-    "blink":     "blink",
-    "touch":     "touch",
-    "mods":      "mods",
-    "youtube":   "mods",
-    "anime":     "mods",
-    "commands":  "mods",
-    "ears":      "ears",
-    "weather":   "weather",
-    "auto":      "phrase",   # [auto phrase]
-    "birthday":  "reminder",
+    "llm": "llm",
+    "memory": "llm",
+    "music": "music",
+    "obsidian": "music",
+    "watch": "watch",
+    "playing": "watch",
+    "pomo": "pomo",
+    "hotkey": "hotkey",
+    "tg": "tg",
+    "reminder": "reminder",
+    "sleep": "away",
+    "away": "away",
+    "blink": "blink",
+    "touch": "touch",
+    "mods": "mods",
+    "youtube": "mods",
+    "anime": "mods",
+    "commands": "mods",
+    "ysh": "mods",
+    "ears": "ears",
+    "weather": "weather",
+    "auto": "phrase",  # [auto phrase]
+    "birthday": "reminder",
 }
 
 
@@ -70,14 +73,15 @@ def _rotate(path: Path) -> None:
         src = path.with_name(f"{name}.{i - 1}")
         dst = path.with_name(f"{name}.{i}")
         if src.exists():
-            src.rename(dst)
+            # Используем replace вместо rename для перезаписи существующего файла
+            src.replace(dst)
     if path.exists():
-        path.rename(path.with_name(f"{name}.0"))
+        path.replace(path.with_name(f"{name}.0"))
 
 
 def debug(msg: str) -> None:
     log_type = _detect_type(msg)
-    path     = _log_file(log_type)
+    path = _log_file(log_type)
 
     if log_type not in _counters:
         _counters[log_type] = _count_lines(path)
@@ -92,5 +96,5 @@ def debug(msg: str) -> None:
 
 
 warning = debug
-info    = debug
-error   = debug
+info = debug
+error = debug

@@ -270,8 +270,12 @@ class DialogueMixin:
 
         if intent == "control" and confidence > 0.6:
             action = entities.get("action", "")
-            self._handle_control(action)
-            return
+            # Только реальные медиа-команды — умный дом идёт через fire("message")
+            _MEDIA_ACTIONS = {"louder", "quieter", "pause", "next", "stop"}
+            if action in _MEDIA_ACTIONS:
+                self._handle_control(action)
+                return
+            # Нет чёткого action — пускаем через моды (умный дом и т.д.)
 
         if intent == "weather" and confidence > 0.6:
             self._handle_weather()
