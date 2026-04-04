@@ -1,29 +1,40 @@
 from __future__ import annotations
 
 import random
-from typing import Optional
 from datetime import datetime
+from typing import Optional
 
-from services import obsidian
-from services import tg_bot
-from services import birthdays as birthday_service
-from services.llm import generate_phrase, update_memory, update_relationship
 import services.llm as _llm_mod
-from core import log
-from core import screenshot
 from config import (
-    SHY_EMOTIONS,
-    DIALOGUE_TIMEOUT_MS, DIALOGUE_SULK_MIN_MS, DIALOGUE_SULK_MAX_MS,
-    WIN_BUBBLE_H, SPRITE_HEIGHT,
+    DIALOGUE_SULK_MAX_MS,
+    DIALOGUE_SULK_MIN_MS,
+    DIALOGUE_TIMEOUT_MS,
     SCREENSHOT_CHANCE_DIALOGUE,
+    SHY_EMOTIONS,
+    SPRITE_HEIGHT,
+    WIN_BUBBLE_H,
 )
+from core import log, screenshot
+from core.intent_classifier import classify as classify_intent
+from services import birthdays as birthday_service
+from services import obsidian, tg_bot
+from config import MEMORY_BACKEND
+from services.llm import generate_phrase, update_memory, update_relationship
 
-_PRAISE_WORDS = ("молодец", "умница", "спасибо", "хорошо сказала", "классно", "отлично", "круто")
-_RUDE_WORDS   = ("дура", "тупая", "заткнись", "идиотка", "бесишь")
+_PRAISE_WORDS = (
+    "молодец",
+    "умница",
+    "спасибо",
+    "хорошо сказала",
+    "классно",
+    "отлично",
+    "круто",
+)
+_RUDE_WORDS = ("дура", "тупая", "заткнись", "идиотка", "бесишь")
 
 _SESSION_TIMEOUT_MIN_MS = 15 * 60_000
 _SESSION_TIMEOUT_MAX_MS = 20 * 60_000
-_SUMMARIZE_THRESHOLD    = 4   # >4 сообщений (2+ обмена) → саммари
+_SUMMARIZE_THRESHOLD = 4  # >4 сообщений (2+ обмена) → саммари
 
 
 class DialogueMixin:
@@ -34,13 +45,18 @@ class DialogueMixin:
         """Детектирует напоминания, задачи и идеи. Возвращает override-контекст или ''."""
         lower = text.lower()
         if "напомни" in lower:
+
             def _on_parsed(delay, rtext):
                 if delay:
-                    self.root.after(0, lambda: self._schedule_reminder(delay, rtext or text))
+                    self.root.after(
+                        0, lambda: self._schedule_reminder(delay, rtext or text)
+                    )
                 else:
                     obsidian.add_task(text, context=lower)
+
             _llm_mod.parse_reminder(text, _on_parsed)
         elif "день рождения" in lower:
+
             def _on_bday(name, month, day):
                 if name:
                     # Используем новый сервис
@@ -49,6 +65,7 @@ class DialogueMixin:
                     now = datetime.now()
                     if month == now.month and day == now.day:
                         self.root.after(0, self._check_birthdays)
+
             _llm_mod.parse_birthday(text, _on_bday)
             # Если это день рождения самого Саши -- используем специальный контекст
             if any(w in lower for w in ("у меня", "мой", "моё", "mine", "my")):
@@ -82,21 +99,26 @@ class DialogueMixin:
         def _cb(text, emotion, _t2, _e2):
             self._llm_busy = False
             phrase = text or "Эй. Ты тут?"
-            em  = emotion or "curious"
+            em = emotion or "curious"
             shy = "shy" if em in SHY_EMOTIONS else "not shy"
             self.root.after(0, lambda: self._start_dialogue(phrase, em, shy))
             # Сохраняем фразу в историю сессии
-            self._dialogue_history.append({"role": "assistant", "content": phrase.replace("\n", " ")})
+            self._dialogue_history.append(
+                {"role": "assistant", "content": phrase.replace("\n", " ")}
+            )
             self._dialogue_msg_count += 1
             self._reset_dialogue_session()
 
-        generate_phrase("dialogue_init", _cb,
-                        chat_history=history,
-                        music_track=wf["track_str"],
-                        window_title=wf["window_title"],
-                        window_exe=wf["window_exe"],
-                        window_minutes=wf["window_minutes"],
-                        workflow_context=wf["text"])
+        generate_phrase(
+            "dialogue_init",
+            _cb,
+            chat_history=history,
+            music_track=wf["track_str"],
+            window_title=wf["window_title"],
+            window_exe=wf["window_exe"],
+            window_minutes=wf["window_minutes"],
+            workflow_context=wf["text"],
+        )
 
     def _start_dialogue(self, text: str, emotion: str, shy: str) -> None:
         self._dialogue_active = True
@@ -109,7 +131,7 @@ class DialogueMixin:
 
     def _dialogue_timeout(self) -> None:
         """Нет ответа -- Юки обижается."""
-        self._dialogue_active    = False
+        self._dialogue_active = False
         self._dialogue_timeout_job = None
         self._dialogue_hide_entry()
         self._dialogue_sulking = True
@@ -129,7 +151,7 @@ class DialogueMixin:
         generate_phrase("dialogue_ignored", _cb)
 
     def _dialogue_end_sulk(self) -> None:
-        self._dialogue_sulking  = False
+        self._dialogue_sulking = False
         self._dialogue_sulk_job = None
 
     def _dialogue_cancel(self) -> None:
@@ -178,7 +200,9 @@ class DialogueMixin:
         # Добавляем сообщение Саши в историю сессии
         self._dialogue_history.append({"role": "user", "content": msg})
         self._dialogue_msg_count += 1
-        history_snapshot = list(self._dialogue_history[:-1])  # без текущего user-сообщения
+        history_snapshot = list(
+            self._dialogue_history[:-1]
+        )  # без текущего user-сообщения
 
         # Скриншот с шансом 30% — чтобы Юки могла видеть экран во время диалога
         screen = ""
@@ -188,33 +212,77 @@ class DialogueMixin:
         def _cb(text, emotion, t2, e2):
             self._llm_busy = False
             phrase = text or "Угу."
-            em  = emotion or "neutral"
+            em = emotion or "neutral"
             shy = "shy" if em in SHY_EMOTIONS else "not shy"
-            self.root.after(0, lambda: self._show_phrase(phrase, em, shy, text2=t2, emotion2=e2))
+            self.root.after(
+                0, lambda: self._show_phrase(phrase, em, shy, text2=t2, emotion2=e2)
+            )
             # Сохраняем ответ Юки в историю
             full = phrase
             if t2:
                 full += " " + t2
-            self._dialogue_history.append({"role": "assistant", "content": full.replace("\n", " ")})
+            self._dialogue_history.append(
+                {"role": "assistant", "content": full.replace("\n", " ")}
+            )
             self._dialogue_msg_count += 1
             self._reset_dialogue_session()
 
-        generate_phrase(ctx_override or "dialogue_reply", _cb,
-                        user_message=msg,
-                        chat_history=history_snapshot,
-                        music_track=wf["track_str"],
-                        window_title=wf["window_title"],
-                        window_exe=wf["window_exe"],
-                        window_minutes=wf["window_minutes"],
-                        workflow_context=wf["text"],
-                        weather=wf.get("weather", ""),
-                        vault_notes=obsidian.get_recent_notes(3),
-                        image_b64=screen)
+        generate_phrase(
+            ctx_override or "dialogue_reply",
+            _cb,
+            user_message=msg,
+            chat_history=history_snapshot,
+            music_track=wf["track_str"],
+            window_title=wf["window_title"],
+            window_exe=wf["window_exe"],
+            window_minutes=wf["window_minutes"],
+            workflow_context=wf["text"],
+            weather=wf.get("weather", ""),
+            vault_notes=obsidian.get_recent_notes(3),
+            image_b64=screen,
+        )
 
     def _receive_voice_message(self, msg: str) -> None:
-        """Голосовое сообщение от мода — обрабатывается как обычный ввод."""
+        """Голосовое сообщение от мода — обрабатывается как обычный ввод или команда."""
         if not msg or self._llm_busy or self._sleeping:
             return
+
+        # Классифицируем намерение
+        intent_result = classify_intent(msg)
+        intent = intent_result["intent"]
+        entities = intent_result.get("entities", {})
+        confidence = intent_result.get("confidence", 0.5)
+
+        log.debug(
+            f"[intent] {msg!r} → {intent} (conf={confidence:.2f}, entities={entities})"
+        )
+
+        # Обработка команд
+        if intent == "play_anime" and confidence > 0.6:
+            title = entities.get("title", "")
+            self._handle_play_anime(title)
+            return
+
+        if intent == "play_music" and confidence > 0.6:
+            artist = entities.get("artist", "")
+            self._handle_play_music(artist)
+            return
+
+        if intent == "control" and confidence > 0.6:
+            action = entities.get("action", "")
+            self._handle_control(action)
+            return
+
+        if intent == "weather" and confidence > 0.6:
+            self._handle_weather()
+            return
+
+        if intent == "set_reminder" and confidence > 0.6:
+            text = entities.get("text", msg)
+            self._handle_reminder(text)
+            return
+
+        # Если не команда — обычный диалог (включая вопросы)
         self._llm_busy = True
         wf = self._build_workflow_context()
         ctx_override = self._process_message_side_effects(msg)
@@ -246,27 +314,150 @@ class DialogueMixin:
         def _cb(text, emotion, t2, e2):
             self._llm_busy = False
             phrase = text or "Угу."
-            em  = emotion or "neutral"
+            em = emotion or "neutral"
             shy = "shy" if em in SHY_EMOTIONS else "not shy"
-            self.root.after(0, lambda: self._show_phrase(phrase, em, shy, text2=t2, emotion2=e2))
+            self.root.after(
+                0, lambda: self._show_phrase(phrase, em, shy, text2=t2, emotion2=e2)
+            )
             full = phrase
             if t2:
                 full += " " + t2
-            self._dialogue_history.append({"role": "assistant", "content": full.replace("\n", " ")})
+            self._dialogue_history.append(
+                {"role": "assistant", "content": full.replace("\n", " ")}
+            )
             self._dialogue_msg_count += 1
             self._reset_dialogue_session()
 
-        generate_phrase(ctx_override or "dialogue_reply", _cb,
-                        user_message=msg,
-                        chat_history=history_snapshot,
-                        music_track=wf["track_str"],
-                        window_title=wf["window_title"],
-                        window_exe=wf["window_exe"],
-                        window_minutes=wf["window_minutes"],
-                        workflow_context=wf["text"],
-                        weather=wf.get("weather", ""),
-                        vault_notes=obsidian.get_recent_notes(3),
-                        image_b64=screen)
+        generate_phrase(
+            ctx_override or "dialogue_reply",
+            _cb,
+            user_message=msg,
+            chat_history=history_snapshot,
+            music_track=wf["track_str"],
+            window_title=wf["window_title"],
+            window_exe=wf["window_exe"],
+            window_minutes=wf["window_minutes"],
+            workflow_context=wf["text"],
+            weather=wf.get("weather", ""),
+            vault_notes=obsidian.get_recent_notes(3),
+            image_b64=screen,
+        )
+
+    # -----------------------------------------------------------------------
+    # Intent handlers
+    # -----------------------------------------------------------------------
+
+    def _handle_play_anime(self, title: str) -> None:
+        """Обработка команды 'включи аниме'."""
+        self._llm_busy = True
+
+        # Пытаемся найти мод anime
+        try:
+            from mods import anime as anime_mod
+
+            # Если "случайное" или пустое — запускаем случайное
+            if not title or "случайн" in title.lower() or "рандом" in title.lower():
+                anime_mod.play_random()
+            else:
+                anime_mod.search_and_play(title)
+        except (ImportError, AttributeError) as e:
+            log.debug(f"[intent] anime mod error: {e}")
+            self._show_phrase("Аниме мод не найден.", "annoyed")
+
+        self._llm_busy = False
+
+    def _handle_play_music(self, artist: str) -> None:
+        """Обработка команды 'включи музыку'."""
+        self._llm_busy = True
+
+        # Музыкальный сервис — только мониторинг, не управление
+        # Открываем Яндекс.Музыку в браузере
+        try:
+            import subprocess
+
+            url = (
+                f"https://music.yandex.ru/search?text={artist}"
+                if artist
+                else "https://music.yandex.ru"
+            )
+            subprocess.Popen(["start", url], shell=True)
+            self._show_phrase(f"Включаю музыку.", "pleased" if artist else "neutral")
+        except Exception as e:
+            log.debug(f"[intent] music open error: {e}")
+            self.show_phrase("Не удалось открыть музыку.", "annoyed")
+
+        self._llm_busy = False
+
+    def _handle_control(self, action: str) -> None:
+        """Обработка команд управления (громкость, пауза)."""
+        self._llm_busy = True
+
+        # Управление громкостью системы
+        try:
+            import ctypes
+            import time
+
+            # Простое управление громкостью через клавиши
+            if action == "louder":
+                ctypes.windll.user32.keybd_event(0xAF, 0, 0, 0)  # VK_VOLUME_UP
+                ctypes.windll.user32.keybd_event(0xAF, 0, 2, 0)
+                self._show_phrase("Громче.", "neutral")
+            elif action == "quieter":
+                ctypes.windll.user32.keybd_event(0xAE, 0, 0, 0)  # VK_VOLUME_DOWN
+                ctypes.windll.user32.keybd_event(0xAE, 0, 2, 0)
+                self._show_phrase("Тише.", "neutral")
+            elif action == "pause":
+                ctypes.windll.user32.keybd_event(0xB3, 0, 0, 0)  # VK_MEDIA_PLAY_PAUSE
+                ctypes.windll.user32.keybd_event(0xB3, 0, 2, 0)
+                self._show_phrase("Пауза.", "neutral")
+            elif action == "next":
+                ctypes.windll.user32.keybd_event(0xB0, 0, 0, 0)  # VK_MEDIA_NEXT_TRACK
+                ctypes.windll.user32.keybd_event(0xB0, 0, 2, 0)
+                self._show_phrase("Дальше.", "neutral")
+        except Exception as e:
+            log.debug(f"[intent] control error: {e}")
+
+        self._llm_busy = False
+
+    def _handle_weather(self) -> None:
+        """Обработка запроса погоды."""
+        self._llm_busy = True
+
+        try:
+            from config import WEATHER_CITY
+            from services import weather as weather_service
+
+            # Запрашиваем погоду если ещё нет
+            if not weather_service.get_weather():
+                weather_service._poll(WEATHER_CITY)
+
+            w = weather_service.get_weather()
+            if w:
+                self._show_phrase(f"{w['temp']}°C, {w['desc']}", "neutral")
+            else:
+                self._show_phrase("Не удалось узнать погоду.", "deadpan")
+        except Exception as e:
+            log.debug(f"[intent] weather error: {e}")
+            self._show_phrase("Не удалось узнать погоду.", "deadpan")
+
+        self._llm_busy = False
+
+    def _handle_reminder(self, text: str) -> None:
+        """Обработка напоминания."""
+        self._llm_busy = True
+
+        try:
+            from services.reminders import ReminderService
+
+            # Создаём сервис и планируем на 5 минут
+            reminders = ReminderService()
+            reminders.schedule(5, text)
+            self._show_phrase("Напомню через 5 минут.", "pleased")
+        except Exception as e:
+            log.debug(f"[intent] reminder error: {e}")
+            self._show_phrase("Не удалось поставить напоминание.", "annoyed")
+
+        self._llm_busy = False
 
     def _open_user_dialogue(self) -> None:
         """Пользователь сам открывает диалог с Юки (Ctrl+Alt+Y)."""
@@ -282,7 +473,7 @@ class DialogueMixin:
             def _cb(text, emotion, t2, e2):
                 self._llm_busy = False
                 phrase = text or "Помодоро идёт. Потом."
-                em  = emotion or "angry"
+                em = emotion or "angry"
                 shy = "shy" if em in SHY_EMOTIONS else "not shy"
                 self.root.after(0, lambda: self._show_phrase(phrase, em, shy))
 
@@ -305,7 +496,9 @@ class DialogueMixin:
         if self._dialogue_session_job:
             self.root.after_cancel(self._dialogue_session_job)
         timeout_ms = random.randint(_SESSION_TIMEOUT_MIN_MS, _SESSION_TIMEOUT_MAX_MS)
-        self._dialogue_session_job = self.root.after(timeout_ms, self._clear_dialogue_session)
+        self._dialogue_session_job = self.root.after(
+            timeout_ms, self._clear_dialogue_session
+        )
         log.debug(f"[dialogue] сессия продлена, сообщений: {self._dialogue_msg_count}")
 
     def _clear_dialogue_session(self) -> None:
@@ -317,6 +510,10 @@ class DialogueMixin:
             self._summarize_dialogue()
         self._dialogue_history.clear()
         self._dialogue_msg_count = 0
+        # Flush буфера LightRAG — диалог закончился, можно спокойно вставлять
+        if MEMORY_BACKEND == "lightrag":
+            from services import lightrag_memory
+            lightrag_memory.flush_pending()
 
     def _summarize_dialogue(self) -> None:
         """Записывает ключевые моменты разговора в память Юки."""

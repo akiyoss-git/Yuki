@@ -28,6 +28,19 @@ yuki.conf
 tg_chat_id.txt
 .env
 .env.*
+.client
+
+# Моды — секреты и рантайм-стейт
+mods/.yandex_smart_home.json
+mods/.ysh_cache.json
+mods/.enabled.json
+mods/.mod_log.json
+
+# Тренировочные данные (личные)
+training_data/
+
+# Мусор
+$null
 
 # Личность (рабочий файл, у каждого свой)
 SOUL.md

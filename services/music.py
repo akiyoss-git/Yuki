@@ -8,20 +8,52 @@ _current_track: Optional[tuple[str, str]] = None  # (artist, title)
 _lock = threading.Lock()
 
 
+_PRIORITY_SOURCES = ("yandex", "яндекс", "яндекс.музыка")
+_SKIP_SOURCES     = ("youtube", "chrome", "chromium", "msedge", "firefox")
+
+
 async def _fetch() -> Optional[tuple[str, str]]:
     try:
         from winrt.windows.media.control import (
             GlobalSystemMediaTransportControlsSessionManager as MediaManager,
         )
         sessions = await MediaManager.request_async()
-        session = sessions.get_current_session()
-        if not session:
+        all_sessions = list(sessions.get_sessions())
+
+        if not all_sessions:
             return None
-        info = await session.try_get_media_properties_async()
-        title = (info.title or "").strip()
-        artist = (info.artist or "").strip()
-        if title:
-            return (artist, title)
+
+        preferred: list = []   # Яндекс
+        neutral:   list = []   # всё остальное кроме YouTube
+        fallback:  list = []   # YouTube / браузер
+
+        for s in all_sessions:
+            app_id = (s.source_app_user_model_id or "").lower()
+            is_priority = any(k in app_id for k in _PRIORITY_SOURCES)
+            is_skip     = any(k in app_id for k in _SKIP_SOURCES)
+
+            if is_priority:
+                preferred.append(s)
+            elif is_skip:
+                fallback.append(s)
+            else:
+                neutral.append(s)
+
+        log.debug(
+            f"[music] sessions: preferred={len(preferred)}"
+            f" neutral={len(neutral)} fallback={len(fallback)}"
+        )
+
+        for s in (preferred or neutral or fallback):
+            try:
+                info = await s.try_get_media_properties_async()
+                title  = (info.title  or "").strip()
+                artist = (info.artist or "").strip()
+                if title:
+                    return (artist, title)
+            except Exception:
+                continue
+
     except Exception as e:
         log.debug(f"[music] fetch error: {e}")
     return None

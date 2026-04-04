@@ -85,24 +85,24 @@ class PeriodicMixin:
         log.debug(f"[reminder] отправлено: {text[:40]!r}")
 
     def _load_pending_reminders(self) -> None:
-        """Загружает отложенные напоминания из obsidian (для обратной совместимости)."""
-        # Старые напоминания из .reminders.json
+        """Загружает отложенные напоминания из ReminderService."""
+        # Планируем уже сохранённые напоминания через tkinter after
         now = time.time()
-        for r in obsidian.load_reminders():
-            delay_sec = r["fire_at"] - now
-            rid, text = r["id"], r["text"]
+        pending = reminder_service.get_service().get_pending()
+        for r in pending:
+            delay_sec = r.fire_at - now
             if delay_sec <= 5:
-                self.root.after(2000, lambda t=text, i=rid: self._fire_reminder(i, t))
+                self.root.after(2000, lambda rem=r: self._fire_reminder(rem.id, rem.text))
             else:
                 delay_ms = int(delay_sec * 1000)
-                self.root.after(delay_ms, lambda t=text, i=rid: self._fire_reminder(i, t))
-        
-        # Новые напоминания из сервиса
+                self.root.after(delay_ms, lambda rem=r: self._fire_reminder(rem.id, rem.text))
+
+        # Callback для новых напоминаний добавленных в рантайме
         reminder_service.set_callback(lambda r: self.root.after(
             0, lambda: tg_bot.send_message(f"Напоминание: {r.text}", emotion="neutral")
         ))
-        
-        log.debug(f"[reminder] загружено: {len(obsidian.load_reminders())} шт.")
+
+        log.debug(f"[reminder] загружено: {len(pending)} шт.")
 
     def _check_birthdays(self) -> None:
         """Проверяет дни рождения через сервис birthdays."""

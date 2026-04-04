@@ -26,6 +26,7 @@ from config import (
     CONTEXT_DESCRIPTIONS,
     TG_QUIET_END,
     DEBUG_NO_LLM,
+    MEMORY_BACKEND,
 )
 
 MEMORY_UPDATE_EVERY = 8
@@ -196,7 +197,7 @@ _STYLE_RULES = """\
 - Пафа и плёнку упоминай вскользь и редко."""
 
 
-def _build_system_prompt() -> str:
+def _build_system_prompt(situation: str = "", user_message: str = "") -> str:
     from services import obsidian
     diary_p = _diary_path()
     mtimes = (
@@ -205,11 +206,25 @@ def _build_system_prompt() -> str:
         _mtime(diary_p) if diary_p else 0.0,
         _mtime(_RELATIONSHIP_PATH),
     )
-    if _prompt_cache.get("mtimes") == mtimes:
-        return _prompt_cache["prompt"]
 
-    soul   = _load_text(SOUL_PATH)
-    memory = _load_text(MEMORY_PATH)
+    soul = _load_text(SOUL_PATH)
+
+    if MEMORY_BACKEND == "lightrag":
+        # Per-message запрос — кэш хранится внутри lightrag_memory (60s TTL).
+        # Промпт-кэш здесь не используем: память меняется под каждое сообщение.
+        from services import lightrag_memory
+        memory = lightrag_memory.query_situational(situation, user_message)
+        if not memory:
+            memory = _load_text(MEMORY_PATH)  # fallback если граф пуст
+        use_cache = False
+    else:
+        # Файловый бэкенд — кэшируем по mtimes как раньше
+        cache_key = (mtimes,)
+        if _prompt_cache.get("cache_key") == cache_key:
+            return _prompt_cache["prompt"]
+        memory = _load_text(MEMORY_PATH)
+        use_cache = True
+
     diary  = _load_text(diary_p) if diary_p else ""
     diary_section = f"---\nПоследняя запись дневника:\n{diary}\n\n" if diary else ""
 
@@ -228,6 +243,8 @@ def _build_system_prompt() -> str:
         f"{diary_section}"
         f"{rel_section}"
         f"---\n"
+        f"ДАТЫ: {_date_context()}\n\n"
+        f"---\n"
         f"{_STYLE_RULES}\n\n"
         f"---\n"
         f"Отвечай ТОЛЬКО JSON без markdown.\n"
@@ -235,8 +252,9 @@ def _build_system_prompt() -> str:
         f'Две фразы:  {{"t":"фраза1","e":"эмоция1","t2":"фраза2","e2":"эмоция2"}}\n'
         f"Эмоции: {EMOTIONS_LIST}."
     )
-    _prompt_cache["mtimes"] = mtimes
-    _prompt_cache["prompt"] = prompt
+    if use_cache:
+        _prompt_cache["cache_key"] = cache_key
+        _prompt_cache["prompt"] = prompt
     return prompt
 
 
@@ -269,6 +287,44 @@ def _time_hint() -> str:
     return f"{now.strftime('%H:%M')}, {part}, {day}"
 
 
+def _date_context() -> str:
+    """
+    Возвращает строку с текущей датой и якорями для временных ссылок.
+    Вставляется в системный промпт, чтобы LLM понимала «вчера», «в прошлую пятницу» и т.д.
+    """
+    from datetime import timedelta
+    now = datetime.now()
+    days_ru = ["понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье"]
+
+    def fmt(d):
+        return d.strftime("%d.%m.%Y") + f" ({days_ru[d.weekday()]})"
+
+    yesterday   = now - timedelta(days=1)
+    day_before  = now - timedelta(days=2)
+    week_ago    = now - timedelta(days=7)
+
+    # Последние пн–вс для «в ту пятницу» и т.п.
+    weekdays = {}
+    for i in range(1, 8):
+        d = now - timedelta(days=i)
+        name = days_ru[d.weekday()]
+        if name not in weekdays:
+            weekdays[name] = d
+
+    last_week_lines = ", ".join(
+        f"{name} = {d.strftime('%d.%m')}"
+        for name, d in list(weekdays.items())[:5]  # пн-пт достаточно
+    )
+
+    return (
+        f"Сегодня: {fmt(now)}. "
+        f"Вчера: {fmt(yesterday)}. "
+        f"Позавчера: {fmt(day_before)}. "
+        f"Неделю назад: {fmt(week_ago)}. "
+        f"Прошлые дни: {last_week_lines}."
+    )
+
+
 # ---------------------------------------------------------------------------
 # generate_phrase
 # ---------------------------------------------------------------------------
@@ -288,7 +344,16 @@ def generate_phrase(
     vault_notes: str = "",
     image_b64: str = "",
 ) -> None:
-    system_msg = _build_system_prompt()
+    # Формируем краткую ситуацию для LightRAG контекста
+    _situation_parts = [context]
+    if window_title:
+        _situation_parts.append(window_title)
+    if music_track:
+        _situation_parts.append(music_track)
+    system_msg = _build_system_prompt(
+        situation=", ".join(_situation_parts),
+        user_message=user_message,
+    )
     ctx_desc   = CONTEXT_DESCRIPTIONS.get(context, "пользователь за компом")
 
     # Контекстная информация (время, окно, музыка и т.д.)
@@ -429,14 +494,13 @@ def generate_phrase(
 
 def generate_diary(pomo_sessions: int, music_track: str, weather: str, callback) -> None:
     """
-    Генерирует запись дневника с перекрёстными ссылками на разделы памяти.
+    Генерирует запись дневника.
+    При MEMORY_BACKEND == "lightrag" — контекст из графа знаний.
+    Иначе — из markdown разделов.
     """
-    from services import memory_links
-    
-    soul   = _load_text(SOUL_PATH)
-    day    = datetime.now().strftime("%d %B %Y")
-    
-    # Загружаем релевантный контекст для ссылок
+    soul = _load_text(SOUL_PATH)
+    day  = datetime.now().strftime("%d %B %Y")
+
     observations = []
     if pomo_sessions:
         observations.append(f"помодоро: {pomo_sessions} сессий")
@@ -444,37 +508,30 @@ def generate_diary(pomo_sessions: int, music_track: str, weather: str, callback)
         observations.append(f"музыка: {music_track}")
     if weather:
         observations.append(f"погода: {weather}")
-    
-    # Находим релевантные разделы для ссылок
-    relevant_links = memory_links.find_section_mentions(" ".join(observations)) if observations else []
-    
-    # Добавляем контекст из памяти для более личных записей
+
+    # Контекст из памяти
     memory_context = ""
-    relevant_sections = memory_links.get_relevant_sections(observations, top_n=2) if observations else {}
-    if relevant_sections:
-        memory_context = "\n\nКонтекст из памяти (для вдохновения):\n" + "\n".join(
-            f"- {k}: {v[:200]}..." for k, v in list(relevant_sections.items())[:2]
-        )
-    
+    if MEMORY_BACKEND == "lightrag":
+        from services import lightrag_memory
+        ctx = lightrag_memory.get_diary_context(observations) if observations else ""
+        if ctx:
+            memory_context = f"\n\nКонтекст из памяти:\n{ctx}"
+    else:
+        from services import memory_links
+        relevant_sections = memory_links.get_relevant_sections(observations, top_n=2) if observations else {}
+        if relevant_sections:
+            memory_context = "\n\nКонтекст из памяти (для вдохновения):\n" + "\n".join(
+                f"- {k}: {v[:200]}..." for k, v in list(relevant_sections.items())[:2]
+            )
+
     system = (
         f"{soul}\n\n"
         "Пишешь личный дневник за сегодня от лица Юки — коротко, в своём стиле. "
         "3-4 предложения. Обычный текст без JSON. "
         "Можешь упомянуть Сашу, активность, музыку, погоду. "
-        "Иногда неожиданно тепло — сразу об этом жалея. "
-        "В конце добавь 1-3 [[ссылки]] на разделы памяти если они уместны.\n\n"
-        "Доступные разделы для ссылок:\n"
-        "- [[01 Личное]] — факты о Саше\n"
-        "- [[02 Работа и технологии]] — программирование\n"
-        "- [[03 Музыка]] — что слушает\n"
-        "- [[04 Аниме]] — что смотрит\n"
-        "- [[05 Игры]] — во что играет\n"
-        "- [[06 Здоровье]] — самочувствие\n"
-        "- [[07 Отношение к Юки]] — как взаимодействует\n\n"
-        "Пример формата:\n"
-        "Текст дневника... [[03 Музыка]] [[06 Здоровье]]"
+        "Иногда неожиданно тепло — сразу об этом жалея."
     )
-    
+
     details = []
     if pomo_sessions:
         details.append(f"помодоро: {pomo_sessions}")
@@ -482,7 +539,7 @@ def generate_diary(pomo_sessions: int, music_track: str, weather: str, callback)
         details.append(f"музыка: {music_track}")
     if weather:
         details.append(f"погода: {weather}")
-    
+
     user_msg = f"Дневник за {day}. {', '.join(details) or 'ничего особенного'}.{memory_context}"
 
     def _worker():
@@ -495,35 +552,12 @@ def generate_diary(pomo_sessions: int, music_track: str, weather: str, callback)
             _update_balance(bal)
             text = result.strip()
             if text:
-                # Извлекаем ссылки из текста (всё после последней [[...]])
-                lines = text.split("\n")
-                main_text = []
-                links = []
-                
-                for line in lines:
-                    # Ищем ссылки в формате [[...]]
-                    import re
-                    found_links = re.findall(r"\[\[([^\]]+)\]\]", line)
-                    if found_links:
-                        links.extend(found_links)
-                        # Удаляем ссылки из основного текста
-                        clean_line = re.sub(r"\s*\[\[[^\]]+\]\]", "", line).strip()
-                        if clean_line:
-                            main_text.append(clean_line)
-                    else:
-                        main_text.append(line)
-                
-                final_text = "\n".join(main_text)
-                
-                # Форматируем ссылки в конец записи
-                if links:
-                    unique_links = list(set(links))
-                    links_block = "\n\n---\n\n**Связанные разделы:**\n" + "\n".join(
-                        f"- [[{link}]]" for link in unique_links
-                    )
-                    final_text += links_block
-                
-                _tlog.log_diary(system, user_msg, final_text)
+                # Для lightrag — дневник тоже вставляем в граф
+                if MEMORY_BACKEND == "lightrag":
+                    from services import lightrag_memory
+                    lightrag_memory.insert(f"Дневник Юки за {day}: {text}")
+
+                _tlog.log_diary(system, user_msg, text)
             callback(text)
         except Exception as e:
             log.debug(f"[llm diary error] {e}")
@@ -576,9 +610,14 @@ def parse_birthday(text: str, callback) -> None:
 def parse_reminder(text: str, callback) -> None:
     system = (
         "Извлеки задержку в минутах и суть напоминания.\n"
+        "Напоминание — это просьба сделать что-то ЧЕРЕЗ КОНКРЕТНОЕ ВРЕМЯ.\n"
+        "Если нет явного указания времени (через X минут/часов) — это НЕ напоминание, верни {\"delay\":null}.\n"
         'JSON: {"delay":<мин>,"text":"что напомнить"} или {"delay":null}\n'
         "'напомни через полчаса выпить воду' → {\"delay\":30,\"text\":\"выпить воду\"}\n"
-        "'через 2 часа позвонить маме' → {\"delay\":120,\"text\":\"позвонить маме\"}"
+        "'через 2 часа позвонить маме' → {\"delay\":120,\"text\":\"позвонить маме\"}\n"
+        "'напомни, что мы смотрели вчера' → {\"delay\":null}\n"
+        "'напомни какое аниме' → {\"delay\":null}\n"
+        "'что было вчера?' → {\"delay\":null}"
     )
 
     def _worker():
@@ -612,27 +651,50 @@ def parse_reminder(text: str, callback) -> None:
 
 def update_memory(observations: list[str]) -> None:
     """
-    Обновляет память с перекрёстными ссылками и историей.
-    
-    Алгоритм:
-    1. Алгоритмически находит релевантные разделы (без LLM)
-    2. Загружает только релевантный контекст (экономия токенов)
-    3. LLM генерирует контент с ссылками
-    4. Записывает в правильный раздел
-    5. Обновляет историю
-    6. Ретроспективно обновляет ссылки
+    Обновляет память Юки.
+
+    Если MEMORY_BACKEND == "lightrag":
+        LightRAG сам извлекает сущности и связи из текста.
+        Не нужна ручная классификация по разделам.
+
+    Иначе (files/obsidian):
+        Старый алгоритм с markdown и перекрёстными ссылками.
     """
+    if MEMORY_BACKEND == "lightrag":
+        _update_memory_lightrag(observations)
+    else:
+        _update_memory_files(observations)
+
+
+def _update_memory_lightrag(observations: list[str]) -> None:
+    """Обновление памяти через LightRAG — буферизуем, flush позже."""
+    from services import lightrag_memory
+
+    if not lightrag_memory.is_ready():
+        log.debug("[memory update] lightrag не готов, пропуск")
+        return
+
+    obs = [o.strip() for o in observations if o.strip()]
+    if not obs:
+        return
+
+    # Кладём в буфер (мгновенно, не блокирует)
+    lightrag_memory.insert_memory(obs)
+    _tlog.log_memory_update("lightrag", "\n".join(obs), "buffered")
+    log.debug(f"[memory update] lightrag buffered: {len(obs)} наблюдений")
+
+
+def _update_memory_files(observations: list[str]) -> None:
+    """Старый алгоритм обновления памяти через markdown файлы."""
     from services import memory_links
-    
-    # 1. Алгоритмический поиск релевантных разделов
+
     relevant_context = memory_links.get_relevant_sections(observations, top_n=3)
-    
-    # 2. Добавляем историю изменений за 24 часа (для контекста что уже записано)
+
     recent_history = memory_links.get_history_for_context(hours=24)
     history_str = "\n".join(f"- {h['timestamp']}: {h['content']}" for h in recent_history) if recent_history else "Нет недавних изменений"
-    
+
     obs_text = "\n".join(f"- {o}" for o in observations)
-    
+
     system_msg = (
         "Ты Юки. Ведёшь заметки о Саше в Obsidian с перекрёстными ссылками.\n\n"
         "Правила:\n"
@@ -659,7 +721,7 @@ def update_memory(observations: list[str]) -> None:
         '}\n\n'
         "Если фактов нет — верни пустой JSON: {}"
     )
-    
+
     user_msg = (
         f"Релевантные разделы (контекст):\n{json.dumps(relevant_context, ensure_ascii=False, indent=2)}\n\n"
         f"История изменений (24ч):\n{history_str}\n\n"
@@ -667,7 +729,7 @@ def update_memory(observations: list[str]) -> None:
         "Проанализируй и запиши в правильный раздел с перекрёстными ссылками. "
         "Если создаёшь новый раздел — укажи is_new_section: true."
     )
-    
+
     def _worker():
         try:
             result, _, bal = _llm(
@@ -678,53 +740,41 @@ def update_memory(observations: list[str]) -> None:
             result = result.strip()
             _update_balance(bal)
             log.debug(f"[memory update raw] {result!r}")
-            
+
             if result and result != "{}":
                 parsed = json.loads(result)
                 section = parsed.get("section")
                 content = parsed.get("content")
                 links = parsed.get("links", [])
-                is_new_section = parsed.get("is_new_section", False)
-                
+
                 if section and content:
-                    # Получаем путь к файлу (статический или новый)
                     section_file = memory_links.get_section_file(section)
-                    
-                    # Читаем текущее содержимое
                     current_content = section_file.read_text(encoding="utf-8") if section_file.exists() else ""
-                    
-                    # Проверяем на дубликаты (простая проверка)
+
                     if content.strip() in current_content:
                         log.debug(f"[memory update] пропуск дубликата в {section_file.name}")
                         return
-                    
-                    # Добавляем блок ссылок если есть
+
                     final_content = content
                     if links:
                         final_content = memory_links.insert_links_to_text(content, links)
-                    
-                    # Дописываем в файл
+
                     with open(section_file, "a", encoding="utf-8") as f:
                         f.write(f"\n{final_content}\n")
-                    
-                    # Сохраняем в историю
+
                     memory_links.save_history_entry(
                         section=section_file.name,
                         content=content,
                         links=links,
                         reason="llm_auto"
                     )
-                    
-                    # Ретроспективное обновление ссылок
                     memory_links.update_retroactive_links(content, links)
-                    
-                    # Обновляем MOC timestamp
                     memory_links.update_moc_timestamp()
-                    
+
                     _tlog.log_memory_update(system_msg, user_msg, content)
                     log.debug(f"[memory update] записано в {section_file.name}")
-                    
+
         except Exception as e:
             log.debug(f"[memory update error] {e}")
-    
+
     threading.Thread(target=_worker, daemon=True).start()

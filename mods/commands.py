@@ -208,16 +208,21 @@ def _handle(text: str, api) -> bool:
     if re.search(r"(пауза)\s+(помодоро|pomodoro|таймер)|помодоро\s+(пауза|pause)", t):
         return _pomo_pause(api)
 
-    # --- Открыть (не ютуб/аниме — они в своих модах) ---
+    # --- Открыть (не ютуб/аниме/умный дом — они в своих модах) ---
+    _SMART_HOME_WORDS = (
+        "свет", "лампа", "люстра", "бра", "торшер", "подсветка",
+        "розетку", "розетка", "чайник", "кондиционер", "обогреватель",
+        "увлажнитель", "пылесос", "шторы", "замок", "колонку", "телевизор",
+    )
     m = re.search(r"(открой|включи|запусти|зайди на)\s+(?P<what>.+)", t)
     if m:
         what = m.group("what")
-        # Пропускаем ютуб и аниме — ими занимаются youtube.py и anime.py
         if not re.search(r"ютуб|youtube|аниме|anime|anilibria", what):
-            result = _open_what(what, api)
-            if result:
-                api.show_phrase("Открываю.", "neutral")
-                return True
+            if not any(w in what for w in _SMART_HOME_WORDS):
+                result = _open_what(what, api)
+                if result:
+                    api.show_phrase("Открываю.", "neutral")
+                    return True
 
     return False
 

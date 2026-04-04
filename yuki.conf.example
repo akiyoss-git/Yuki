@@ -25,8 +25,20 @@ engine = "gemini"
 [memory]
 # Хранение памяти: "files" — в папке memory/ рядом с exe
 #                  "obsidian" — в указанном Obsidian vault
+#                  "lightrag" — граф знаний (LightRAG)
 backend = "files"
 obsidian_vault = ""
+
+# LightRAG — по умолчанию Ollama (бесплатно, локально)
+# LLM для извлечения сущностей:
+lightrag_model = "qwen2.5:1.5b"
+lightrag_base_url = "http://localhost:11434"
+lightrag_api_key = "ollama"
+# Эмбеддинги:
+embedding_model = "nomic-embed-text"
+embedding_dim = 768
+embedding_base_url = "http://localhost:11434"
+embedding_api_key = "ollama"
 
 [app]
 language = "ru"

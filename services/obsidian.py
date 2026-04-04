@@ -358,7 +358,12 @@ def save_reminder(rid: str, text: str, fire_at: float) -> None:
 def load_reminders() -> list[dict]:
     try:
         if _REMINDERS.exists():
-            return json.loads(_REMINDERS.read_text(encoding="utf-8"))
+            data = json.loads(_REMINDERS.read_text(encoding="utf-8"))
+            # Поддержка обоих форматов: список напрямую и {"reminders": [...]}
+            if isinstance(data, list):
+                return data
+            if isinstance(data, dict):
+                return data.get("reminders", [])
     except Exception:
         pass
     return []
