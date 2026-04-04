@@ -1,89 +1,66 @@
-# 📚 Документация Юки
+# Документация Юки
 
-**Последнее обновление:** 27.03.2026
+**Последнее обновление:** 04.04.2026
 
 ---
 
-## 📁 Основная документация
+## Основная документация
 
 | Файл | Описание |
 |------|----------|
-| [YMP_PROTOCOL.md](YMP_PROTOCOL.md) | **Yuki Mod Protocol** — универсальная система модулей |
-| [HOTSWAP_MODULES.md](HOTSWAP_MODULES.md) | Hot Swap модули — перезагрузка без рестарта |
-| [PLUGPLAY.md](PLUGPLAY.md) | Plug & Play — авто-реакция на новые модули |
-| [XTTS_INSTALL.md](XTTS_INSTALL.md) | Установка XTTS v2 для смены голосов |
-| [SESSION_SUMMARY.md](SESSION_SUMMARY.md) | Итоги сессии разработки (27.03.2026) |
-| [IDEAS_EXPANDED.md](IDEAS_EXPANDED.md) | Расширенный список идей с оценкой |
+| [YMP_PROTOCOL.md](YMP_PROTOCOL.md) | Yuki Mod Protocol — создание модов, API хуков |
+| [YUKI_MODULAR_ARCHITECTURE.md](YUKI_MODULAR_ARCHITECTURE.md) | Архитектура проекта |
+| [ENV_SETUP.md](ENV_SETUP.md) | Настройка yuki.conf, ключи API, LightRAG |
+| [DEPENDENCIES.md](DEPENDENCIES.md) | Зависимости проекта |
+| [HOTSWAP_MODULES.md](HOTSWAP_MODULES.md) | Hot Swap — перезагрузка модов без рестарта |
+| [PLUGPLAY.md](PLUGPLAY.md) | Plug & Play — авто-реакция на новые моды |
 
 ---
 
-## 📁 Примеры модулей
-
-Примеры модулей находятся в папке `mods/`:
+## Дополнительно
 
 | Файл | Описание |
 |------|----------|
-| `basic_mod.py` | Базовый модуль с хуками |
-| `webhook_mod.py` | Webhook сервер |
-| `polling_mod.py` | Polling источник |
-| `custom_hook.py` | Кастомные хуки и действия |
-| `context_mod.py` | Работа с контекстом |
+| [IDEAS_EXPANDED.md](IDEAS_EXPANDED.md) | Идеи с оценкой |
+| [SESSION_SUMMARY.md](SESSION_SUMMARY.md) | Итоги сессий разработки |
+| [MODS_DEPENDENCIES.md](MODS_DEPENDENCIES.md) | Зависимости отдельных модов |
 
 ---
 
-## 📁 Структура памяти
+## Структура памяти
 
-Память Юки хранится в `memory/Yuki/`:
+Память Юки хранится на двух уровнях:
 
 ```
 memory/Yuki/
-├── 00 MOC.md                 # Главная навигация
-├── 01 Личное.md              # Разделы памяти
-├── 02 Работа и технологии.md
-├── 03 Музыка.md
-├── 04 Аниме.md
-├── 05 Игры.md
-├── 06 Здоровье.md
-├── 07 Отношение к Юки.md
-├── Память.md                 # Навигация
-├── Память (старое).md        # Архив
-├── _Шаблоны.md               # Шаблоны записей
-├── _История изменений.md     # Документация истории
-├── Дневник/                  # Ежедневные записи
-├── Задачи/                   # Задачи
-└── Идеи/                     # Идеи
+└── lightrag/               # LightRAG граф знаний (в .gitignore)
+    ├── graph_chunk_entity_relation.graphml
+    ├── kv_store_*.json
+    └── vdb_*.json
 ```
+
+Оперативные данные (relationship, mood, напоминания) хранятся в JSON-файлах через `services/obsidian.py`.
 
 ---
 
-## 🚀 Быстрый старт
-
-### 1. Установка зависимостей
+## Быстрый старт
 
 ```bash
-pip install watchdog TTS playsound
+# Установить зависимости
+pip install -r requirements.txt
+
+# Настроить конфиг
+copy yuki.conf.example yuki.conf
+# Заполнить yuki.conf
+
+# Запустить
+python app.py
 ```
-
-### 2. Запуск
-
-```bash
-python mascot.py
-```
-
-### 3. Управление модами
-
-- **ПКМ по Юки** → **📦 Модули** — управление модами
-- **ПКМ по Юки** → **🎤 Голос** — смена голоса (XTTS)
-- Положи `.py` файл в `mods/` — авто-загрузка
 
 ---
 
-## 🔗 Ссылки
+## Ссылки
 
-- [SOUL.md](../SOUL.md) — личность Юки
-- [config.py](../config.py) — конфигурация
-- [memory/Yuki/](../memory/Yuki/) — память Юки
-
----
-
-*Теги: #документация #ymp #модули #память*
+- [../README.md](../README.md) — корневой README
+- [../yuki.conf.example](../yuki.conf.example) — пример конфигурации
+- [../config.py](../config.py) — загрузка конфигурации

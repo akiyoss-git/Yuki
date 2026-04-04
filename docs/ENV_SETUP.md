@@ -1,135 +1,163 @@
-# 🔐 Настройка переменных окружения для Юки
-
-## 📁 Файлы
-
-| Файл | Назначение | Коммитить в git? |
-|------|------------|------------------|
-| `.env` | **Приватные ключи** (ваша конфигурация) | ❌ НЕТ |
-| `.env.example` | Шаблон для других пользователей | ✅ ДА |
+# Настройка окружения
 
 ---
 
-## 🚀 Быстрая настройка
+## Конфигурационный файл
 
-### Вариант 1: Через файл .env (рекомендуется)
-
-1. **Скопируйте шаблон:**
-   ```bash
-   copy .env.example .env
-   ```
-
-2. **Откройте `.env`** и заполните ключами:
-   ```bash
-   # LLM API (aitunnel.ru)
-   LLM_API_KEY=sk-aitunnel-ваш_ключ
-   LLM_BASE_URL=https://api.aitunnel.ru/v1/
-   LLM_MODEL=gemini-3.1-flash-lite-preview
-   
-   # Telegram Bot
-   TG_BOT_TOKEN=ваш_токен_бота
-   
-   # Weather
-   WEATHER_CITY=Nizhny Novgorod
-   ```
-
-3. **Запустите Юки:**
-   ```bash
-   python mascot.py
-   ```
-
----
-
-### Вариант 2: Через системные переменные
-
-#### Windows (PowerShell)
-
-```powershell
-$env:LLM_API_KEY="sk-aitunnel-ваш_ключ"
-$env:TG_BOT_TOKEN="ваш_токен_бота"
-python mascot.py
-```
-
-#### Linux/macOS
+Юки читает конфиг из `yuki.conf` (TOML). Шаблон: `yuki.conf.example`.
 
 ```bash
-export LLM_API_KEY="sk-aitunnel-ваш_ключ"
-export TG_BOT_TOKEN="ваш_токен_бота"
-python mascot.py
+copy yuki.conf.example yuki.conf
+```
+
+Файл `yuki.conf` в `.gitignore` — не коммитится.
+
+---
+
+## Секции конфига
+
+### [api] — LLM и Telegram
+
+```toml
+[api]
+llm_key = "sk-..."              # API ключ (aitunnel, OpenAI и др.)
+llm_base_url = "https://api.aitunnel.ru/v1/"
+llm_model = "gemini-3.1-flash-lite-preview"
+
+tg_token = ""                   # Токен бота (@BotFather)
+tg_chat_id = 0                  # Твой chat_id (@userinfobot)
+```
+
+### [tts] — синтез речи
+
+```toml
+[tts]
+engine = "pyttsx3"              # "pyttsx3" или "server"
+rate = 175
+volume = 0.9
+```
+
+### [stt] — распознавание речи
+
+```toml
+[stt]
+engine = "gemini"               # используется Gemini API
+```
+
+### [memory] — память
+
+```toml
+[memory]
+backend = "lightrag"            # "files", "obsidian" или "lightrag"
+obsidian_vault = ""             # путь к vault (только для backend = obsidian)
+
+# LightRAG — модели через Ollama
+lightrag_model = "qwen3:8b"             # для извлечения сущностей (insert)
+lightrag_query_model = "qwen2.5:1.5b"  # для синтеза (query)
+lightrag_base_url = "http://localhost:11434"
+lightrag_api_key = "ollama"
+
+# Эмбеддинги
+embedding_model = "nomic-embed-text"
+embedding_dim = 768
+embedding_base_url = "http://localhost:11434"
+embedding_api_key = "ollama"
+```
+
+### [app]
+
+```toml
+[app]
+language = "ru"
 ```
 
 ---
 
-## 🔒 Безопасность
+## LightRAG — настройка
 
-### ✅ Что делать
+LightRAG использует Ollama для локальных моделей.
 
-- ✅ Используйте `.env` для приватных ключей
-- ✅ Добавьте `.env` в `.gitignore` (уже сделано)
-- ✅ Не передавайте `.env` другим людям
+### 1. Установить Ollama
 
-### ❌ Чего не делать
+Скачать: https://ollama.com
 
-- ❌ Не коммитьте `.env` в git
-- ❌ Не используйте `.env.example` для реальных ключей
-
----
-
-## 📝 Получение ключей
-
-### LLM API (aitunnel.ru)
-
-1. Зарегистрируйтесь на https://aitunnel.ru
-2. Создайте API ключ в личном кабинете
-3. Скопируйте ключ в `.env.local`
-
-### Telegram Bot
-
-1. Откройте @BotFather в Telegram
-2. Отправьте `/newbot`
-3. Следуйте инструкциям
-4. Скопируйте токен в `.env.local`
-
----
-
-## 🛠️ Проверка настройки
+### 2. Скачать модели
 
 ```bash
-python -c "from config import API_KEY, TG_BOT_TOKEN; print('OK' if API_KEY and TG_BOT_TOKEN else 'ERROR')"
+ollama pull qwen3:8b
+ollama pull qwen2.5:1.5b
+ollama pull nomic-embed-text
 ```
 
-**Ожидаемый вывод:**
-```
-OK
+### 3. Проверить что Ollama запущена
+
+```bash
+ollama list
 ```
 
-**Если ошибка:**
+### 4. Настроить yuki.conf
+
+```toml
+[memory]
+backend = lightrag
+lightrag_model = qwen3:8b
+lightrag_query_model = qwen2.5:1.5b
+lightrag_base_url = http://localhost:11434
+lightrag_api_key = ollama
+embedding_model = nomic-embed-text
+embedding_dim = 768
+embedding_base_url = http://localhost:11434
+embedding_api_key = ollama
 ```
-⚠️  Предупреждение: Не найдены переменные: LLM_API_KEY, TG_BOT_TOKEN
-   Скопируйте .env.example в .env.local и заполните ключами
-   Или установите системные переменные окружения
+
+### 5. Миграция из Obsidian (если нужно)
+
+```bash
+python scripts/migrate_to_lightrag.py
 ```
 
 ---
 
-## 📊 Структура файлов
+## Telegram бот
 
-```
-my-personal-alt-girl/
-├── .env                 # 🔒 Приватные ключи (НЕ КОММИТИТЬ)
-├── .env.example         # 📝 Шаблон для других (можно коммитить)
-├── .gitignore           # Исключает .env из git
-└── config.py            # Загружает переменные
+1. Открыть @BotFather → `/newbot`
+2. Скопировать токен в `tg_token`
+3. Узнать свой chat_id через @userinfobot → в `tg_chat_id`
+
+---
+
+## Яндекс Умный дом
+
+Токен хранится в `mods/.yandex_smart_home.json` (в .gitignore).
+
+```bash
+# PowerShell скрипт для получения токена
+.\mods\get_yandex_token.ps1
 ```
 
 ---
 
-## 🔗 Ссылки
+## LLM API ключ
 
-- [python-dotenv документация](https://pypi.org/project/python-dotenv/)
-- [12 Factor App: Config](https://12factor.net/config)
-- [aitunnel.ru](https://aitunnel.ru)
-- [Telegram Bot API](https://core.telegram.org/bots/api)
+Поддерживаются любые OpenAI-совместимые провайдеры:
+
+| Провайдер | base_url |
+|-----------|----------|
+| aitunnel.ru | `https://api.aitunnel.ru/v1/` |
+| OpenAI | `https://api.openai.com/v1/` |
+| OpenRouter | `https://openrouter.ai/api/v1/` |
 
 ---
 
-*Теги: #безопасность #конфигурация #env #ключи*
+## Проверка настройки
+
+```bash
+python -c "from config import LLM_KEY, TG_TOKEN; print('OK')"
+```
+
+---
+
+## Ссылки
+
+- [DEPENDENCIES.md](DEPENDENCIES.md) — что установить
+- [YUKI_MODULAR_ARCHITECTURE.md](YUKI_MODULAR_ARCHITECTURE.md) — архитектура
