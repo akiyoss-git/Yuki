@@ -13,35 +13,40 @@ import tempfile
 import threading
 from datetime import datetime
 from pathlib import Path
-from typing import Optional, Callable
+from typing import Callable, Optional
 
 from telegram import Update
-from telegram.ext import ApplicationBuilder, MessageHandler, CommandHandler, filters, ContextTypes
-
-from core import log
-from services import stt
-from config import TG_BOT_TOKEN, TG_CHAT_ID_PATH
+from telegram.ext import (
+    ApplicationBuilder,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
 
 # ---------------------------------------------------------------------------
 # Sticker storage
 # ---------------------------------------------------------------------------
-
 from config import BASE_DIR as _BASE_DIR
+from config import TG_BOT_TOKEN, TG_CHAT_ID_PATH
+from core import log
+from services import stt
+
 _STICKERS_PATH = _BASE_DIR / "tg_stickers.json"
-_STICKER_SEND_CHANCE = 0.25   # вероятность отправить стикер вместе с ответом
+_STICKER_SEND_CHANCE = 0.25  # вероятность отправить стикер вместе с ответом
 
 # Маппинг эмоций Юки → подходящие эмодзи для стикеров
 _EMOTION_EMOJIS = {
-    "happy":     {"😊", "😄", "🥰", "☺️", "😁"},
-    "pleased":   {"😊", "🥹", "☺️", "🫶"},
-    "laughing":  {"😂", "🤣", "😆", "😹"},
-    "smug":      {"😏", "🙃", "😌"},
-    "smirk":     {"😏", "🤭", "😒"},
-    "annoyed":   {"😒", "🙄", "😤", "😑"},
-    "angry":     {"😡", "🤬", "💢", "😠"},
-    "deadpan":   {"😐", "🫤", "😶", "🥱"},
-    "neutral":   {"😐", "🙂", "👀"},
-    "sleepy":    {"😴", "🥱", "💤", "😪"},
+    "happy": {"😊", "😄", "🥰", "☺️", "😁"},
+    "pleased": {"😊", "🥹", "☺️", "🫶"},
+    "laughing": {"😂", "🤣", "😆", "😹"},
+    "smug": {"😏", "🙃", "😌"},
+    "smirk": {"😏", "🤭", "😒"},
+    "annoyed": {"😒", "🙄", "😤", "😑"},
+    "angry": {"😡", "🤬", "💢", "😠"},
+    "deadpan": {"😐", "🫤", "😶", "🥱"},
+    "neutral": {"😐", "🙂", "👀"},
+    "sleepy": {"😴", "🥱", "💤", "😪"},
     "surprised": {"😮", "😲", "👀", "🫨"},
 }
 
@@ -89,10 +94,10 @@ _NO_LOAD_REPLIES = [
 ]
 
 _chat_id: Optional[int] = None
-_app     = None
-_loop    = None
+_app = None
+_loop = None
 _on_message_cb: Optional[Callable[[str, int], None]] = None
-_on_photo_cb:   Optional[Callable[[bytes, int], None]] = None
+_on_photo_cb: Optional[Callable[[bytes, int], None]] = None
 _collecting_stickers = False
 
 # ---------------------------------------------------------------------------
@@ -101,10 +106,22 @@ _collecting_stickers = False
 
 _tg_history: list[dict] = []
 TG_HISTORY_MAX = 10
+_last_repeated_response = ""  # отслеживаем последний повтор
 
 
 def add_to_history(role: str, content: str) -> None:
     """Добавить сообщение в историю диалога (обрезает до TG_HISTORY_MAX)."""
+    global _last_repeated_response
+
+    # Проверяем на повторы от ассистента
+    if role == "assistant":
+        if content == _last_repeated_response:
+            # Юки повторила ту же фразу — очищаем историю
+            _tg_history.clear()
+            _last_repeated_response = ""
+        else:
+            _last_repeated_response = content
+
     _tg_history.append({"role": role, "content": content})
     if len(_tg_history) > TG_HISTORY_MAX:
         _tg_history.pop(0)
@@ -138,6 +155,7 @@ def get_chat_id() -> Optional[int]:
 # Handlers
 # ---------------------------------------------------------------------------
 
+
 async def _register_user(update: Update) -> None:
     global _chat_id
     if not update.effective_chat:
@@ -155,7 +173,9 @@ async def _handle_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     log.debug("[tg] /start получен")
 
 
-async def _handle_addstickers(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+async def _handle_addstickers(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
     global _collecting_stickers
     await _register_user(update)
     _collecting_stickers = True
@@ -192,9 +212,9 @@ async def _handle_sticker(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
     await _register_user(update)
 
-    sticker  = update.message.sticker
-    file_id  = sticker.file_id
-    emoji    = sticker.emoji or ""
+    sticker = update.message.sticker
+    file_id = sticker.file_id
+    emoji = sticker.emoji or ""
 
     if _collecting_stickers:
         stickers = _load_stickers()
@@ -202,7 +222,9 @@ async def _handle_sticker(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         if not any(s["file_id"] == file_id for s in stickers):
             stickers.append({"file_id": file_id, "emoji": emoji})
             _save_stickers(stickers)
-            await update.message.reply_text(f"Запомнила. {emoji or '(без эмодзи)'} — всего {len(stickers)} шт.")
+            await update.message.reply_text(
+                f"Запомнила. {emoji or '(без эмодзи)'} — всего {len(stickers)} шт."
+            )
             log.debug(f"[tg] стикер сохранён: {emoji!r} {file_id[:20]}...")
         else:
             await update.message.reply_text("Этот уже есть.")
@@ -247,7 +269,7 @@ async def _handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     await _register_user(update)
     log.debug("[tg] фото получено, скачиваю...")
     try:
-        photo = update.message.photo[-1]   # лучшее качество
+        photo = update.message.photo[-1]  # лучшее качество
         tg_file = await context.bot.get_file(photo.file_id)
         data = await tg_file.download_as_bytearray()
         if _on_photo_cb:
@@ -268,6 +290,7 @@ async def _handle_no_load(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 # ---------------------------------------------------------------------------
 # Send helpers
 # ---------------------------------------------------------------------------
+
 
 def send_message(text: str, emotion: str = "neutral") -> None:
     """Отправить текст (и иногда стикер) Саше."""
@@ -296,13 +319,16 @@ def send_message(text: str, emotion: str = "neutral") -> None:
 # Start
 # ---------------------------------------------------------------------------
 
-def start(on_message: Callable[[str, int], None],
-          on_photo: Optional[Callable[[bytes, int], None]] = None) -> None:
+
+def start(
+    on_message: Callable[[str, int], None],
+    on_photo: Optional[Callable[[bytes, int], None]] = None,
+) -> None:
     global _chat_id, _app, _loop, _on_message_cb, _on_photo_cb
 
     _chat_id = _load_chat_id()
     _on_message_cb = on_message
-    _on_photo_cb   = on_photo
+    _on_photo_cb = on_photo
 
     def _run():
         global _app, _loop
@@ -310,17 +336,21 @@ def start(on_message: Callable[[str, int], None],
         async def _main():
             global _app
             _app = ApplicationBuilder().token(TG_BOT_TOKEN).build()
-            _app.add_handler(CommandHandler("start",       _handle_start))
+            _app.add_handler(CommandHandler("start", _handle_start))
             _app.add_handler(CommandHandler("addstickers", _handle_addstickers))
-            _app.add_handler(CommandHandler("done",        _handle_done))
-            _app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, _handle_message))
+            _app.add_handler(CommandHandler("done", _handle_done))
+            _app.add_handler(
+                MessageHandler(filters.TEXT & ~filters.COMMAND, _handle_message)
+            )
             _app.add_handler(MessageHandler(filters.Sticker.ALL, _handle_sticker))
             _app.add_handler(MessageHandler(filters.VOICE, _handle_voice))
             _app.add_handler(MessageHandler(filters.PHOTO, _handle_photo))
-            _app.add_handler(MessageHandler(
-                filters.VIDEO | filters.Document.ALL,
-                _handle_no_load,
-            ))
+            _app.add_handler(
+                MessageHandler(
+                    filters.VIDEO | filters.Document.ALL,
+                    _handle_no_load,
+                )
+            )
 
             async with _app:
                 await _app.start()

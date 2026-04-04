@@ -22,33 +22,75 @@ from core import log
 
 try:
     from playwright.sync_api import sync_playwright
+
     _PLAYWRIGHT_OK = True
 except ImportError:
     sync_playwright = None
     _PLAYWRIGHT_OK = False
 
-_CHROMIUM   = r"C:\Users\sawer\AppData\Local\Chromium\Application\chrome.exe"
+_CHROMIUM = r"C:\Users\sawer\AppData\Local\Chromium\Application\chrome.exe"
 _DEBUG_PORT = 9222
-_DEBUG_URL  = f"http://localhost:{_DEBUG_PORT}"
-_ANIME_URL  = "https://anilibria.top/"
+_DEBUG_URL = f"http://localhost:{_DEBUG_PORT}"
+_ANIME_URL = "https://anilibria.top/"
 _API_SEARCH = "https://anilibria.top/api/v1/anime/catalog/releases?limit=1&f[search]={}"
 
-_OPEN_TRIGGERS   = ("открой аниме", "запусти аниме", "включи аниме", "включай аниме", "anilibria")
-_RANDOM_TRIGGERS = ("случайное аниме", "случайный аниме", "рандомное аниме", "рандом аниме")
-_SEARCH_PREFIXES = ("найди аниме ", "поищи аниме ", "включи аниме ", "включай аниме ", "открой аниме ")
+_OPEN_TRIGGERS = (
+    "открой аниме",
+    "запусти аниме",
+    "включи аниме",
+    "включай аниме",
+    "anilibria",
+)
+_RANDOM_TRIGGERS = (
+    "случайное аниме",
+    "случайный аниме",
+    "рандомное аниме",
+    "рандом аниме",
+)
+_SEARCH_PREFIXES = (
+    "найди аниме ",
+    "поищи аниме ",
+    "включи аниме ",
+    "включай аниме ",
+    "открой аниме ",
+)
 
 # Слова, которые говорят что это разговор, а не команда
 _CHAT_WORDS = (
-    "?", "что ", "как ", "почему ", "когда ", "где ", "зачем ", "какое", "какой", "какая",
-    "расскажи", "объясни", "посоветуй", "рекомендуй", "нравится", "смотрел",
-    "смотрела", "знаешь", "слышала", "видела", "любишь", "лучше", "хорошее",
-    "топ ", "список", "стоит ли", "советуешь",
+    "?",
+    "что ",
+    "как ",
+    "почему ",
+    "когда ",
+    "где ",
+    "зачем ",
+    "какое",
+    "какой",
+    "какая",
+    "расскажи",
+    "объясни",
+    "посоветуй",
+    "рекомендуй",
+    "нравится",
+    "смотрел",
+    "смотрела",
+    "знаешь",
+    "слышала",
+    "видела",
+    "любишь",
+    "лучше",
+    "хорошее",
+    "топ ",
+    "список",
+    "стоит ли",
+    "советуешь",
 )
 
 
 # ---------------------------------------------------------------------------
 # API
 # ---------------------------------------------------------------------------
+
 
 def _api_search(query: str):
     """Возвращает (alias, title) первого результата или (None, None)."""
@@ -87,15 +129,18 @@ def _api_random():
 # Browser helpers (shared Chromium on port 9222)
 # ---------------------------------------------------------------------------
 
+
 def _launch(url: str = _ANIME_URL):
     log.debug(f"[anime] запуск Chromium → {url}")
-    subprocess.Popen([
-        _CHROMIUM,
-        f"--remote-debugging-port={_DEBUG_PORT}",
-        "--new-window",
-        "--force-dark-mode",
-        url,
-    ])
+    subprocess.Popen(
+        [
+            _CHROMIUM,
+            f"--remote-debugging-port={_DEBUG_PORT}",
+            "--new-window",
+            "--force-dark-mode",
+            url,
+        ]
+    )
 
 
 def _connect(retries: int = 4, delay: float = 1.5):
@@ -110,7 +155,7 @@ def _connect(retries: int = 4, delay: float = 1.5):
             log.debug(f"[anime] подключились, url={page.url!r}")
             return pw, page
         except Exception as e:
-            log.debug(f"[anime] connect attempt {attempt+1}/{retries}: {e}")
+            log.debug(f"[anime] connect attempt {attempt + 1}/{retries}: {e}")
             if attempt < retries - 1:
                 time.sleep(delay)
     pw.stop()
@@ -129,6 +174,7 @@ def _ensure_connected(api):
 # ---------------------------------------------------------------------------
 # Actions
 # ---------------------------------------------------------------------------
+
 
 def _do_random(api):
     alias, title = _api_random()
@@ -181,8 +227,48 @@ def _bg(fn, *args):
 
 
 # ---------------------------------------------------------------------------
+# Public API for intent classifier
+# ---------------------------------------------------------------------------
+
+
+def search_and_play(query: str) -> None:
+    """Публичный API для поиска аниме по названию."""
+    from app import _app_instance
+
+    if _app_instance is None:
+        return
+
+    api = type(
+        "MockAPI",
+        (),
+        {
+            "show_phrase": lambda self, s, e: _app_instance._show_phrase(s, e),
+        },
+    )()
+    _bg(_do_search, query, api)
+
+
+def play_random() -> None:
+    """Публичный API для случайного аниме."""
+    from app import _app_instance
+
+    if _app_instance is None:
+        return
+
+    api = type(
+        "MockAPI",
+        (),
+        {
+            "show_phrase": lambda self, s, e: _app_instance._show_phrase(s, e),
+        },
+    )()
+    _bg(_do_random, api)
+
+
+# ---------------------------------------------------------------------------
 # Mod setup
 # ---------------------------------------------------------------------------
+
 
 def setup(api):
     if not _PLAYWRIGHT_OK:
@@ -203,7 +289,7 @@ def setup(api):
         # Поиск: "найди аниме наруто" / "включи аниме ванпис"
         for prefix in _SEARCH_PREFIXES:
             if lower.startswith(prefix):
-                query = text[len(prefix):].strip()
+                query = text[len(prefix) :].strip()
                 if query:
                     api.show_phrase("Ищу.", "neutral")
                     _bg(_do_search, query, api)

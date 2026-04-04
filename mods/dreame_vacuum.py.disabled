@@ -1,0 +1,435 @@
+"""
+Dreame Robot Vacuum Mod — управление роботом-пылесосом Dreame через python-miio.
+
+Команды:
+  женя начни уборку / женя стоп / женя домой
+  женя статус / женя заряд / женя ошибка
+  женя мощность [тихая/обычная/сильная/макс]
+  женя найди себя
+  женя площадь / женя время
+
+Настройка:
+  1. pip install python-miio
+  2. Получи IP и токен пылесоса:
+     miiocli cloud  (логин от Xiaomi аккаунта)
+  3. Положи конфиг в mods/.dreame_vacuum.json:
+     {
+       "ip": "192.168.1.XX",
+       "token": "32-символьный-токен"
+     }
+
+Хуки:
+  dreame_status_change(status)  → изменение состояния
+"""
+
+import re
+import threading
+import time
+from pathlib import Path
+from typing import Optional
+
+from core import log
+
+# ---------------------------------------------------------------------------
+# Конфигурация
+# ---------------------------------------------------------------------------
+
+CONFIG_FILE = Path(__file__).parent / ".dreame_vacuum.json"
+POLL_INTERVAL = 120  # секунд между опросами статуса
+
+# Алиасы мощности всасывания
+FAN_SPEED_MAP = {
+    "тих": 0,        # Quiet
+    "обычн": 1,      # Standard
+    "сильн": 2,      # Strong
+    "макс": 3,       # Max
+    "турб": 3,
+}
+
+FAN_SPEED_NAMES = {
+    0: "тихая",
+    1: "обычная",
+    2: "сильная",
+    3: "максимальная",
+}
+
+# Состояния пылесоса
+STATUS_NAMES = {
+    "unknown": "неизвестно",
+    "sweeping": "убирает",
+    "idle": "ждёт",
+    "paused": "на паузе",
+    "error": "ошибка",
+    "returning": "возвращается домой",
+    "charging": "заряжается",
+    "mopping": "моет",
+}
+
+# ---------------------------------------------------------------------------
+# Клиент пылесоса
+# ---------------------------------------------------------------------------
+
+_vacuum = None
+_last_status = {}
+_last_poll = 0
+
+
+def _load_config() -> Optional[dict]:
+    if not CONFIG_FILE.exists():
+        return None
+    try:
+        import json
+        return json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+    except Exception as e:
+        log.debug(f"[dreame] ошибка конфига: {e}")
+        return None
+
+
+def _get_vacuum():
+    """Ленивая инициализация клиента."""
+    global _vacuum
+    if _vacuum is not None:
+        return _vacuum
+
+    config = _load_config()
+    if not config:
+        log.debug("[dreame] конфиг не найден")
+        return None
+
+    try:
+        from miio import DeviceFactory
+        ip = config["ip"]
+        token = config["token"]
+        _vacuum = DeviceFactory.create(ip, token)
+        log.debug(f"[dreame] подключён к {ip}")
+        return _vacuum
+    except ImportError:
+        log.debug("[dreame] python-miio не установлен. pip install python-miio")
+        return None
+    except Exception as e:
+        log.debug(f"[dreame] ошибка подключения: {e}")
+        return None
+
+
+def _get_status() -> Optional[dict]:
+    """Получает статус пылесоса."""
+    global _last_status, _last_poll
+    vac = _get_vacuum()
+    if not vac:
+        return None
+
+    now = time.time()
+    if now - _last_poll < 30 and _last_status:
+        return _last_status
+
+    try:
+        status = vac.status()
+        data = {}
+
+        # Основные поля
+        for attr in ["battery_level", "mode", "state", "fan_state",
+                      "cleaning_time", "clean_area", "error", "faults"]:
+            try:
+                val = getattr(status, attr, None)
+                if val is not None:
+                    # Если это Enum — берём value/name
+                    if hasattr(val, "value"):
+                        val = val.value
+                    elif hasattr(val, "name"):
+                        val = val.name
+                data[attr] = val
+            except Exception:
+                pass
+
+        # Пытаемся получить operating_mode и device_status
+        for attr in ["operating_mode", "device_status"]:
+            try:
+                val = getattr(status, attr, None)
+                if val is not None:
+                    if hasattr(val, "name"):
+                        data[attr] = val.name
+                    else:
+                        data[attr] = val
+            except Exception:
+                pass
+
+        _last_status = data
+        _last_poll = now
+        return data
+    except Exception as e:
+        log.debug(f"[dreame] ошибка статуса: {e}")
+        return _last_status or {}
+
+
+def _format_status(status: dict) -> str:
+    """Форматирует статус для отображения."""
+    parts = []
+
+    # Состояние
+    state = status.get("state") or status.get("device_status") or status.get("operating_mode")
+    if state:
+        state_str = str(state).lower()
+        for key, name in STATUS_NAMES.items():
+            if key in state_str:
+                parts.append(name)
+                break
+        else:
+            parts.append(str(state))
+
+    # Заряд
+    battery = status.get("battery_level")
+    if battery is not None:
+        parts.append(f"🔋 {battery}%")
+
+    # Время уборки
+    cleaning_time = status.get("cleaning_time")
+    if cleaning_time:
+        mins = int(cleaning_time)
+        parts.append(f"⏱ {mins} мин")
+
+    # Площадь
+    area = status.get("clean_area")
+    if area:
+        parts.append(f"📐 {area} м²")
+
+    # Ошибка
+    error = status.get("error") or status.get("faults")
+    if error and error != 0:
+        parts.append(f"⚠️ ошибка {error}")
+
+    return " | ".join(parts) if parts else "статус неизвестен"
+
+
+# ---------------------------------------------------------------------------
+# Обработчики команд
+# ---------------------------------------------------------------------------
+
+# Все варианты имени пылесоса
+VACUUM_NAMES = ["женя", "zhenya", "zhenya", "пылесос", "робот", "dreame"]
+
+
+def _handle_command(text: str, api) -> bool:
+    """Обрабатывает команду управления пылесосом."""
+    t = text.strip().lower()
+
+    # Проверяем что команда адресована пылесосу
+    is_vacuum_cmd = any(name in t for name in VACUUM_NAMES)
+    if not is_vacuum_cmd:
+        return False
+
+    # Убираем имя пылесоса из команды
+    cmd = t
+    for name in VACUUM_NAMES:
+        cmd = cmd.replace(name, "").strip()
+
+    vac = _get_vacuum()
+    if not vac:
+        api.show_phrase("Пылесос не подключён. Проверь конфиг.", "annoyed")
+        return True
+
+    def _run(fn, success_msg=None, error_msg=None):
+        """Запускает команду в потоке."""
+        def _do():
+            try:
+                fn()
+                if success_msg:
+                    api.show_phrase(success_msg, "pleased")
+            except Exception as e:
+                log.debug(f"[dreame] ошибка команды: {e}")
+                api.show_phrase(error_msg or f"Ошибка: {e}", "annoyed")
+        threading.Thread(target=_do, daemon=True).start()
+
+    # --- Статус ---------------------------------------------------------------
+    if re.search(r"(статус|состояние|как дела|что делаешь|стат)", cmd):
+        status = _get_status()
+        if status:
+            text = _format_status(status)
+            api.show_phrase(text, "neutral")
+        else:
+            api.show_phrase("Не могу получить статус.", "annoyed")
+        return True
+
+    # --- Заряд ----------------------------------------------------------------
+    if re.search(r"(заряд|батаре|battery|сколько процентов)", cmd):
+        status = _get_status()
+        battery = status.get("battery_level") if status else None
+        if battery is not None:
+            api.show_phrase(f"Заряд {battery}%.", "neutral")
+        else:
+            api.show_phrase("Не знаю заряд.", "deadpan")
+        return True
+
+    # --- Начать уборку --------------------------------------------------------
+    if re.search(r"(начн|старт|start|уборк|чист|my)", cmd):
+        _run(vac.start, "Начинаю уборку.", "Не могу начать уборку.")
+        return True
+
+    # --- Стоп -----------------------------------------------------------------
+    if re.search(r"(стоп|stop|останов|хватит|прекрат)", cmd):
+        _run(vac.stop, "Остановила.", "Не могу остановить.")
+        return True
+
+    # --- Домой ----------------------------------------------------------------
+    if re.search(r"(домой|дом|база|dock|вернись|на базу|зарядк)", cmd):
+        _run(vac.home, "Возвращаюсь домой.", "Не могу отправить домой.")
+        return True
+
+    # --- Найти себя -----------------------------------------------------------
+    if re.search(r"(найди себя|где ты|ты тут|покажись|зву)", cmd):
+        _run(vac.identify, "Я тут! *пищит*", "Не могу пищать.")
+        return True
+
+    # --- Мощность всасывания --------------------------------------------------
+    m = re.search(r"(мощност|всасыван|fan)\s+(?P<speed>.+)", cmd)
+    if m:
+        speed_text = m.group("speed")
+        speed_val = None
+        for name, val in FAN_SPEED_MAP.items():
+            if name in speed_text:
+                speed_val = val
+                break
+
+        if speed_val is not None:
+            def _set_fan():
+                try:
+                    vac.set_fan_speed_preset(speed_val)
+                    api.show_phrase(f"Мощность: {FAN_SPEED_NAMES.get(speed_val, speed_val)}.", "pleased")
+                except Exception as e:
+                    api.show_phrase(f"Ошибка: {e}", "annoyed")
+            threading.Thread(target=_set_fan, daemon=True).start()
+        else:
+            api.show_phrase("Мощности: тихая, обычная, сильная, макс.", "deadpan")
+        return True
+
+    # --- Время уборки ---------------------------------------------------------
+    if re.search(r"(время|сколько времени|долго)", cmd):
+        status = _get_status()
+        ct = status.get("cleaning_time") if status else None
+        if ct:
+            api.show_phrase(f"Убирает {int(ct)} минут.", "neutral")
+        else:
+            api.show_phrase("Не знаю время уборки.", "deadpan")
+        return True
+
+    # --- Площадь --------------------------------------------------------------
+    if re.search(r"(площад|квадрат|метр|area)", cmd):
+        status = _get_status()
+        area = status.get("clean_area") if status else None
+        if area:
+            api.show_phrase(f"Убрал {area} квадратных метров.", "pleased")
+        else:
+            api.show_phrase("Не знаю площадь.", "deadpan")
+        return True
+
+    # --- Ошибка ---------------------------------------------------------------
+    if re.search(r"(ошибк|error|проблем|что сломал)", cmd):
+        status = _get_status()
+        error = status.get("error") or status.get("faults")
+        if error and error != 0:
+            api.show_phrase(f"Ошибка {error}. Посмотри в приложении.", "annoyed")
+        else:
+            api.show_phrase("Ошибок нет. Всё хорошо.", "happy")
+        return True
+
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Periodic polling
+# ---------------------------------------------------------------------------
+
+def _periodic_check(api) -> bool:
+    """Периодически проверяет статус пылесоса."""
+    global _last_poll
+    now = time.time()
+    if now - _last_poll < POLL_INTERVAL:
+        return False
+
+    _last_poll = now
+    status = _get_status()
+    if not status:
+        return False
+
+    prev_state = api.get_context("dreame_last_state")
+    curr_state = status.get("state") or status.get("device_status")
+
+    if prev_state and curr_state and prev_state != curr_state:
+        api.call_action("dreame_status_change", status)
+
+        # Реакция на важные события
+        state_str = str(curr_state).lower()
+        if "return" in state_str:
+            api.show_phrase("Пылесос возвращается домой.", "neutral")
+        elif "charg" in state_str:
+            battery = status.get("battery_level", "?")
+            api.show_phrase(f"Пылесос заряжается. {battery}%.", "neutral")
+        elif "error" in state_str:
+            api.show_phrase("Пылесос ошибся. Проверь его.", "annoyed")
+
+    api.set_context("dreame_last_state", curr_state)
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Mod setup
+# ---------------------------------------------------------------------------
+
+def setup(api):
+    config = _load_config()
+    if config is None:
+        log.debug("[dreame] конфиг не найден, мод не активен")
+        return
+
+    log.debug("[dreame] загружен")
+
+    # Регистрируем хук
+    api.register_hook("dreame_status_change", arg_types=(dict,))
+
+    # Команды
+    @api.on("message")
+    def on_message(text: str):
+        return _handle_command(text, api) or None
+
+    # Периодический опрос
+    @api.on("periodic")
+    def on_periodic():
+        return _periodic_check(api)
+
+    # Действия для других модов
+    @api.register_action("dreame_start")
+    def dreame_start():
+        vac = _get_vacuum()
+        if vac:
+            vac.start()
+            return True
+        return False
+
+    @api.register_action("dreame_stop")
+    def dreame_stop():
+        vac = _get_vacuum()
+        if vac:
+            vac.stop()
+            return True
+        return False
+
+    @api.register_action("dreame_home")
+    def dreame_home():
+        vac = _get_vacuum()
+        if vac:
+            vac.home()
+            return True
+        return False
+
+    @api.register_action("dreame_status")
+    def dreame_status():
+        return _get_status()
+
+    # Приветствие
+    @api.on("startup")
+    def on_startup():
+        status = _get_status()
+        if status:
+            battery = status.get("battery_level", "?")
+            api.show_phrase(f"Женя онлайн. Заряд {battery}%.", "pleased")
+        else:
+            api.show_phrase("Женя не отвечает.", "annoyed")

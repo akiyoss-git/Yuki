@@ -12,11 +12,10 @@ import queue
 import threading
 from typing import Callable, Optional
 
+# -- Конфигурация -------------------------------------------------------------
+from config import _conf as _app_conf
 from core import log
 
-# -- Конфигурация -------------------------------------------------------------
-
-from config import _conf as _app_conf
 _tts_conf = _app_conf.get("tts", {})
 
 # SAPI Rate: -10 (медленно) до 10 (быстро), 0 = нормально
@@ -47,10 +46,12 @@ _pyttsx3_engine = None
 # TTS сервер (порт 8080)
 # ---------------------------------------------------------------------------
 
+
 def _init_tts_server() -> bool:
     global _tts_server_available
     try:
         from services import tts_client
+
         if tts_client.is_available():
             _tts_server_available = True
             log.debug("[tts] сервер доступен (порт 8080)")
@@ -62,12 +63,17 @@ def _init_tts_server() -> bool:
         return False
 
 
-def _speak_server(text: str, emotion: str = "neutral", on_start=None, on_done=None) -> bool:
+def _speak_server(
+    text: str, emotion: str = "neutral", on_start=None, on_done=None
+) -> bool:
     if not _tts_server_available:
         return False
     try:
         from services import tts_client
-        return tts_client.speak(text, emotion=emotion, on_start=on_start, on_done=on_done)
+
+        return tts_client.speak(
+            text, emotion=emotion, on_start=on_start, on_done=on_done
+        )
     except Exception as e:
         log.debug(f"[tts] ошибка синтеза через сервер: {e}")
         return False
@@ -77,10 +83,15 @@ def _speak_server(text: str, emotion: str = "neutral", on_start=None, on_done=No
 # pyttsx3 Fallback
 # ---------------------------------------------------------------------------
 
+
 def _ensure_pywin32_dlls() -> None:
-    import os, sys
+    import os
+    import sys
+
     if getattr(sys, "frozen", False):
-        dll_dir = os.path.join(os.path.dirname(sys.executable), "lib", "site-packages", "pywin32_system32")
+        dll_dir = os.path.join(
+            os.path.dirname(sys.executable), "lib", "site-packages", "pywin32_system32"
+        )
     else:
         dll_dir = None
         for sp in sys.path:
@@ -105,10 +116,8 @@ def _init_pyttsx3() -> bool:
     _ensure_pywin32_dlls()
     try:
         import pyttsx3
+
         _pyttsx3_engine = pyttsx3.init()
-        _pyttsx3_engine.setProperty("voice", 0)
-        _pyttsx3_engine.setProperty("rate", _RATE)
-        _pyttsx3_engine.setProperty("volume", _VOLUME / 100.0)
         log.debug("[tts] pyttsx3 запущен")
         return True
     except Exception as e:
@@ -132,6 +141,7 @@ def _speak_pyttsx3(text: str) -> bool:
 # ---------------------------------------------------------------------------
 # Worker
 # ---------------------------------------------------------------------------
+
 
 def _worker():
     _init_tts_server()
@@ -169,8 +179,12 @@ def start() -> None:
     threading.Thread(target=_worker, daemon=True).start()
 
 
-def speak(text: str, on_done: Optional[Callable] = None, emotion: str = "neutral",
-          on_start: Optional[Callable] = None) -> None:
+def speak(
+    text: str,
+    on_done: Optional[Callable] = None,
+    emotion: str = "neutral",
+    on_start: Optional[Callable] = None,
+) -> None:
     """Поставить текст в очередь на озвучку. Неблокирующий."""
     if not text:
         if on_start:

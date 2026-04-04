@@ -7,12 +7,12 @@ TTS Client — синтез речи через локальный TTS серв�
 
 import threading
 import time
-from typing import Optional, Callable
+from typing import Callable, Optional
 
 import numpy as np
 
-from core import log
 from config import _conf as _app_conf
+from core import log
 
 # ---------------------------------------------------------------------------
 # Конфигурация
@@ -23,16 +23,18 @@ XTTS_URL = _xtts_conf.get("url", "http://127.0.0.1:8080")
 
 # Сколько секунд аудио буферируем перед началом воспроизведения
 # (чтобы не было заиканий при медленной генерации)
-_PREBUFFER_SEC = 0.4
+_PREBUFFER_SEC = 0.8  # увеличено с 0.4 для стабильности
 
 
 # ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
 
+
 def is_available() -> bool:
     try:
         import requests
+
         resp = requests.get(f"{XTTS_URL}/health", timeout=3)
         return resp.ok and resp.json().get("status") == "ok"
     except Exception as e:
@@ -40,9 +42,12 @@ def is_available() -> bool:
         return False
 
 
-def speak(text: str, emotion: str = "neutral",
-          on_start: Optional[Callable] = None,
-          on_done: Optional[Callable] = None) -> bool:
+def speak(
+    text: str,
+    emotion: str = "neutral",
+    on_start: Optional[Callable] = None,
+    on_done: Optional[Callable] = None,
+) -> bool:
     """Стриминговое воспроизведение: аудио начинает играть до конца генерации."""
     try:
         import requests
