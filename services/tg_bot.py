@@ -100,6 +100,9 @@ _on_message_cb: Optional[Callable[[str, int], None]] = None
 _on_photo_cb: Optional[Callable[[bytes, int], None]] = None
 _collecting_stickers = False
 
+# Отслеживание типа входящего сообщения для соответствующего ответа
+_last_message_type: str = "text"  # "text", "voice", или "photo"
+
 # ---------------------------------------------------------------------------
 # Conversation history
 # ---------------------------------------------------------------------------
@@ -151,6 +154,11 @@ def get_chat_id() -> Optional[int]:
     return _chat_id
 
 
+def get_last_message_type() -> str:
+    """Вернуть тип последнего входящего сообщения: 'text', 'voice', или 'photo'."""
+    return _last_message_type
+
+
 # ---------------------------------------------------------------------------
 # Handlers
 # ---------------------------------------------------------------------------
@@ -196,12 +204,14 @@ async def _handle_done(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
 
 async def _handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    global _last_message_type
     if not update.message or not update.message.text:
         return
     await _register_user(update)
     log.debug(f"[tg] входящее стикер: {update.message.sticker!r}")
     text = update.message.text.strip()
     log.debug(f"[tg] входящее: {text!r}")
+    _last_message_type = "text"  # Пользователь написал текст
     if _on_message_cb:
         _on_message_cb(text, _chat_id)
 
@@ -238,9 +248,11 @@ async def _handle_sticker(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
 async def _handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Голосовое сообщение из Telegram — расшифровать через Vosk и передать как текст."""
+    global _last_message_type
     if not update.message or not update.message.voice:
         return
     await _register_user(update)
+    _last_message_type = "voice"  # Пользователь отправил голос
     log.debug("[tg] голосовое получено, скачиваю...")
 
     tg_file = await context.bot.get_file(update.message.voice.file_id)
@@ -264,9 +276,11 @@ async def _handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
 async def _handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Входящая картинка/мем — скачиваем и передаём в колбэк."""
+    global _last_message_type
     if not update.message or not update.message.photo:
         return
     await _register_user(update)
+    _last_message_type = "photo"  # Пользователь отправил фото
     log.debug("[tg] фото получено, скачиваю...")
     try:
         photo = update.message.photo[-1]  # лучшее качество
@@ -315,6 +329,54 @@ def send_message(text: str, emotion: str = "neutral") -> None:
     asyncio.run_coroutine_threadsafe(_send(), _loop)
 
 
+def send_voice(audio_bytes: bytes, duration: float, emotion: str = "neutral") -> None:
+    """Отправить голосовое сообщение (OGG Opus) Саше.
+
+    Args:
+        audio_bytes: OGG Opus encoded audio data
+        duration: Duration of audio in seconds
+        emotion: Emotion for optional sticker (unused currently)
+    """
+    if _chat_id is None or _app is None or _loop is None:
+        log.debug("[tg] send_voice: не готов")
+        return
+
+    if not audio_bytes:
+        log.debug("[tg] send_voice: пустой audio_bytes")
+        return
+
+    async def _send():
+        ogg_file = None
+        try:
+            # Создать временный файл с OGG audio
+            ogg_file = tempfile.NamedTemporaryFile(suffix=".ogg", delete=False)
+            ogg_file.write(audio_bytes)
+            ogg_file.flush()
+            ogg_file.close()
+
+            # Отправить голос
+            with open(ogg_file.name, "rb") as f:
+                await _app.bot.send_voice(
+                    chat_id=_chat_id,
+                    voice=f,
+                    duration=int(duration),
+                )
+            log.debug(
+                f"[tg] голос отправлен: {len(audio_bytes)} bytes, {duration:.2f} sec"
+            )
+        except Exception as e:
+            log.debug(f"[tg] ошибка отправки голоса: {e}")
+        finally:
+            # Очистить временный файл
+            if ogg_file and Path(ogg_file.name).exists():
+                try:
+                    Path(ogg_file.name).unlink()
+                except Exception:
+                    pass
+
+    asyncio.run_coroutine_threadsafe(_send(), _loop)
+
+
 # ---------------------------------------------------------------------------
 # Start
 # ---------------------------------------------------------------------------
@@ -332,6 +394,7 @@ def start(
 
     def _run():
         global _app, _loop
+        import time as _time
 
         async def _main():
             global _app
@@ -360,9 +423,16 @@ def start(
 
         _loop = asyncio.new_event_loop()
         asyncio.set_event_loop(_loop)
-        try:
-            _loop.run_until_complete(_main())
-        except Exception as e:
-            log.debug(f"[tg] ошибка loop: {e}")
+
+        # Retry с экспоненциальной задержкой — не даём спам-restart loop
+        delay = 5
+        while True:
+            try:
+                _loop.run_until_complete(_main())
+                break  # нормальное завершение (не должно случиться)
+            except Exception as e:
+                log.debug(f"[tg] ошибка loop: {e}, повтор через {delay}с")
+                _time.sleep(delay)
+                delay = min(delay * 2, 300)  # макс 5 минут между попытками
 
     threading.Thread(target=_run, daemon=True).start()

@@ -249,6 +249,9 @@ class TouchMixin:
         return ""
 
     def _on_mouse_motion(self, event) -> None:
+        if self._sleeping:
+            return
+
         zone = self._get_touch_zone(event.y)
 
         if self._touch_reset_job:
@@ -306,6 +309,9 @@ class TouchMixin:
         ticks = self._touch_zone_ticks
         level = _rel_level()
 
+        # Проверяем историю конфликтов для модификации реакций
+        conflict_factor = self._get_conflict_factor()
+
         if zone == "head":
             self._schedule_head_comfort_reset()
             if ticks == 1:
@@ -315,6 +321,8 @@ class TouchMixin:
                     update_relationship("rude")  # неприятное касание от чужого
                 else:
                     text, emotion, shy = random.choice(_HEAD_1)
+                    # Модифицируем эмоцию с учётом конфликтов
+                    emotion = self._apply_conflict_modifier(emotion, conflict_factor)
                 self._do_blink(300)
             elif ticks == TOUCH_TICKS_HEAD_2:
                 # При низком уровне — до _HEAD_2 не доходим, повторяем _HEAD_1
@@ -322,17 +330,20 @@ class TouchMixin:
                     text, emotion, shy = random.choice(_HEAD_1_STRANGER)
                 else:
                     text, emotion, shy = random.choice(_HEAD_2)
+                    emotion = self._apply_conflict_modifier(emotion, conflict_factor)
                 self._do_blink(1500)
             elif ticks == TOUCH_TICKS_HEAD_3:
                 if level < 20:
                     return  # просто игнорируем
                 text, emotion, shy = random.choice(_HEAD_3)
+                emotion = self._apply_conflict_modifier(emotion, conflict_factor)
                 self._do_blink(2000)
                 self._head_comfort = min(self._head_comfort + 1, 2)
             elif ticks > TOUCH_TICKS_HEAD_3 and (ticks - TOUCH_TICKS_HEAD_3) % 5 == 0:
                 if level < 20:
                     return
                 text, emotion, shy = random.choice(_HEAD_3)
+                emotion = self._apply_conflict_modifier(emotion, conflict_factor)
                 self._do_blink(2000)
             else:
                 return
@@ -402,3 +413,62 @@ class TouchMixin:
     def _head_comfort_reset(self) -> None:
         self._head_comfort = 0
         self._head_comfort_reset_job = None
+
+    def _get_conflict_factor(self) -> float:
+        """
+        Возвращает множитель холодности на основе истории конфликтов.
+        0.0 = нет конфликтов (тёплая реакция)
+        1.0 = много недавних конфликтов (холодная реакция)
+        """
+        try:
+            from services.obsidian import load_relationship
+            from datetime import datetime, timedelta
+
+            data = load_relationship()
+            conflicts = data.get("conflicts", [])
+
+            if not conflicts:
+                return 0.0
+
+            # Считаем недавние конфликты (последние 24 часа)
+            now = datetime.now()
+            recent_conflicts = 0
+            unresolved = 0
+
+            for c in conflicts:
+                date_str = c.get("date", "")
+                try:
+                    conflict_time = datetime.fromisoformat(date_str)
+                    if (now - conflict_time) < timedelta(hours=24):
+                        recent_conflicts += 1
+                        if not c.get("resolution"):
+                            unresolved += 1
+                except (ValueError, TypeError):
+                    continue
+
+            # Формула: каждый недавный конфликт +0.2, каждый неразрешённый +0.3
+            factor = min(1.0, recent_conflicts * 0.2 + unresolved * 0.3)
+            return factor
+        except Exception as e:
+            from core import log
+            log.debug(f"[touch] conflict_factor error: {e}")
+            return 0.0
+
+    def _apply_conflict_modifier(self, emotion: str, conflict_factor: float) -> str:
+        """
+        Модифицирует эмоцию на основе истории конфликтов.
+        Если Саша недавно грубил — более холодная реакция.
+        """
+        if conflict_factor < 0.3:
+            return emotion  # нет конфликтов — обычная реакция
+
+        # При наличии конфликтов — более холодная реакция
+        if emotion in ("happy", "pleased", "laughing"):
+            # Позитивные эмоции → более сдержанные
+            return "neutral" if conflict_factor > 0.6 else emotion
+        elif emotion in ("neutral", "deadpan"):
+            # Нейтральные → более холодные
+            return "annoyed" if conflict_factor > 0.7 else "deadpan"
+
+        return emotion  # негативные остаются негативными
+
