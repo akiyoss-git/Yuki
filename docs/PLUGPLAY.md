@@ -60,7 +60,11 @@ pip install watchdog
 ### 2. Запусти Юки
 
 ```bash
+# Монолит
 python mascot.py
+
+# Или headless backend (без GUI)
+python backend.py
 ```
 
 ### 3. Добавь новый модуль
@@ -99,7 +103,7 @@ emotions = ["smug", "pleased", "annoyed", "deadpan"]
 
 ### Отключить Plug & Play
 
-Закомментируй в `app.py`:
+Закомментируй в `app.py` (монолит) или `server/backend_app.py` (backend):
 
 ```python
 # init_plugplay(self)

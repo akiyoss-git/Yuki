@@ -79,8 +79,6 @@ def _check_env():
 
 _check_env()
 
-# Memory backend: "files" (default) | "obsidian" | "lightrag"
-MEMORY_BACKEND = _conf.get("memory", {}).get("backend", "files")
 MEMORY_OBSIDIAN_PATH = _conf.get("memory", {}).get("obsidian_vault", "")
 
 # LightRAG settings (по умолчанию Ollama — бесплатно, локально)
@@ -109,6 +107,69 @@ LIGHTRAG_EMBEDDING_BASE_URL = _get(
 LIGHTRAG_EMBEDDING_API_KEY = _get(
     "memory", "embedding_api_key", "LIGHTRAG_EMBEDDING_API_KEY", "ollama"
 )
+
+# ---------------------------------------------------------------------------
+# Hybrid memory (Kuni-style vector index + LightRAG graph)
+# ---------------------------------------------------------------------------
+
+# Memory backend: "files" | "obsidian" | "lightrag" | "hybrid"
+MEMORY_BACKEND = _conf.get("memory", {}).get("backend", "files")
+
+# Hybrid memory settings
+HYBRID_VECTOR_DIM = int(
+    _get("memory", "hybrid_vector_dim", "HYBRID_VECTOR_DIM", "768")
+)
+COSINE_SIMILARITY_THRESHOLD = float(
+    _get("memory", "cosine_threshold", "COSINE_SIMILARITY_THRESHOLD", "0.8")
+)
+PLAGIARISM_THRESHOLD = float(
+    _get("memory", "plagiarism_threshold", "PLAGIARISM_THRESHOLD", "0.97")
+)
+
+# Relevance decay
+RELEVANCE_HALF_LIFE_HOURS = float(
+    _get("memory", "relevance_half_life", "RELEVANCE_HALF_LIFE_HOURS", "720")
+)
+RELEVANCE_BOOST_ON_USE = float(
+    _get("memory", "relevance_boost", "RELEVANCE_BOOST_ON_USE", "0.05")
+)
+
+# Plagiarism check
+PLAGIARISM_CHECK_ENABLED = _conf.get("memory", {}).get(
+    "plagiarism_enabled", True
+)
+
+# Sleep consolidation
+SLEEP_CONSOLIDATION_HOUR_START = int(
+    _get("sleep", "hour_start", "SLEEP_CONSOLIDATION_HOUR_START", "22")
+)
+SLEEP_CONSOLIDATION_HOUR_END = int(
+    _get("sleep", "hour_end", "SLEEP_CONSOLIDATION_HOUR_END", "9")
+)
+SLEEP_MAX_CONSOLIDATION_TIME = int(
+    _get("sleep", "max_time", "SLEEP_MAX_CONSOLIDATION_TIME", "180")
+)
+SLEEP_CONSOLIDATION_MODEL = _get(
+    "sleep", "model", "SLEEP_CONSOLIDATION_MODEL", "qwen3:8b"
+)
+SLEEP_RECENT_WEIGHT = float(
+    _get("sleep", "recent_weight", "SLEEP_RECENT_WEIGHT", "0.8")
+)
+SLEEP_MAX_CHUNK_CHARS = int(
+    _get("sleep", "max_chunk_chars", "SLEEP_MAX_CHUNK_CHARS", "3000")
+)
+SLEEP_MIN_CONFIDENCE_DROP = float(
+    _get("sleep", "min_confidence_drop", "SLEEP_MIN_CONFIDENCE_DROP", "-0.5")
+)
+
+# ---------------------------------------------------------------------------
+# Ears / PTT
+# ---------------------------------------------------------------------------
+
+# В headless-режиме (backend.py) PTT не запускается на бэкенде —
+# микрофон и хоткей работают на стороне frontend'а.
+# Включается через yuki.conf: [ears] headless = true
+EARS_HEADLESS: bool = _conf.get("ears", {}).get("headless", False)
 
 # ---------------------------------------------------------------------------
 # Debug flags (выключи после отладки)

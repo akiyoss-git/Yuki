@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import base64
+import threading
 
 from services import tg_bot
 from services.llm import generate_phrase
 from services import obsidian
 from services import weather
+from services import tts
+from services import audio_utils
 from config import SHY_EMOTIONS
+from core import log
 
 
 class TgMixin:
@@ -40,7 +44,45 @@ class TgMixin:
             result = phrase or "Угу."
             clean = result.replace("\n", " ")
             tg_bot.add_to_history("assistant", clean)
-            tg_bot.send_message(clean, emotion=emotion or "neutral")
+
+            # Определить тип ответа на основе типа входящего сообщения
+            message_type = tg_bot.get_last_message_type()
+            should_send_voice = message_type == "voice"
+
+            if should_send_voice:
+                # Попытаться отправить голосовое сообщение
+                def _send_voice_in_thread():
+                    try:
+                        log.debug(f"[tg_voice] начинаю синтез: {clean[:50]}...")
+
+                        # Захватить raw PCM audio из TTS
+                        pcm_data = tts.speak_and_capture(clean, emotion=emotion or "neutral")
+                        if not pcm_data:
+                            log.debug("[tg_voice] TTS недоступен, отправляю текст")
+                            tg_bot.send_message(clean, emotion=emotion or "neutral")
+                            return
+
+                        # Конвертировать PCM в OGG Opus
+                        audio_bytes = pcm_data["audio"]
+                        sample_rate = pcm_data["sample_rate"]
+                        duration = pcm_data["duration"]
+
+                        log.debug(f"[tg_voice] конвертирую: {len(audio_bytes)} bytes, {sample_rate} Hz, {duration:.2f} sec")
+                        ogg_bytes = audio_utils.convert_pcm_to_ogg(audio_bytes, sample_rate)
+
+                        # Отправить голос в Telegram
+                        log.debug(f"[tg_voice] отправляю OGG: {len(ogg_bytes)} bytes")
+                        tg_bot.send_voice(ogg_bytes, duration, emotion=emotion or "neutral")
+
+                    except Exception as e:
+                        log.debug(f"[tg_voice] ошибка отправки голоса: {e}, отправляю текст вместо")
+                        tg_bot.send_message(clean, emotion=emotion or "neutral")
+
+                # Запустить в отдельном потоке чтобы не блокировать UI
+                threading.Thread(target=_send_voice_in_thread, daemon=True).start()
+            else:
+                # Просто отправить текст
+                tg_bot.send_message(clean, emotion=emotion or "neutral")
 
         generate_phrase(ctx_override or "dialogue_reply", _cb,
                         user_message=text,
@@ -73,6 +115,8 @@ class TgMixin:
             result = phrase or "Хм."
             clean = result.replace("\n", " ")
             tg_bot.add_to_history("assistant", clean)
+
+            # На фото отвечаем текстом (не голосом)
             tg_bot.send_message(clean, emotion=emotion or "neutral")
 
         generate_phrase("tg_meme", _cb,

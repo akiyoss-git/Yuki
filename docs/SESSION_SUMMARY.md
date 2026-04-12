@@ -1,3 +1,243 @@
+# 📝 Сессии изменений
+
+---
+
+# Сессия: 13.04.2026 — Удаление монолита
+
+## Контекст
+
+Убран монолитный режим запуска. Единственная архитектура — backend + frontend через WebSocket.
+
+## Удалённые файлы
+
+| Файл | Причина |
+|------|---------|
+| `mascot.py` | Монолитный entry point — устарел |
+| `app.py` | `MascotApp` — монолитный класс; вся логика теперь в `BackendApp` + `FrontendApp` |
+
+## Изменённые файлы
+
+| Файл | Что изменилось |
+|------|----------------|
+| `server/app.py` | Удалена функция `start_background()` (использовалась только в mascot.py); удалён `_server_thread`; обновлён docstring |
+| `app_combined.py` | Убрана ссылка на `python mascot.py` из docstring |
+| `backend.py` | Убран комментарий «как в mascot.py» |
+| `docs/BACKEND_FRONTEND.md` | Убран раздел «Монолит (Phase 1)» |
+
+## Итоговые точки входа
+
+| Файл | Описание |
+|------|----------|
+| `backend.py` | Headless backend: `python backend.py --port 7532` |
+| `frontend.py` | Tkinter frontend: `python frontend.py ws://host:7532/ws` |
+| `app_combined.py` | Оба в одном процессе: `python app_combined.py` |
+
+---
+
+# Сессия: 13.04.2026 — Аудио-стриминг, PTT, Window Context
+
+## Контекст
+
+**Цель:** Переосмыслить разделение ответственности. TTS-аудио должно генерироваться на backend и стримиться на frontend. Микрофон (PTT) и определение активного окна — на frontend.
+
+**Ключевой принцип:**
+- Backend = мозг: LLM, STT (Gemini), TTS-генерация, память
+- Frontend = тело и органы: mic, audio playback, window context, рендеринг
+
+---
+
+## 📁 Изменённые файлы
+
+| Файл | Что изменилось |
+|------|----------------|
+| `server/ws_protocol.py` | +5 констант: `MSG_SPEAK_START/END/CANCEL`, `MSG_AUDIO_PTT`, `MSG_CONTEXT_UPDATE` |
+| `services/tts_client.py` | Добавлен `speak_stream_ws(text, emotion, on_chunk, on_done)` |
+| `server/app.py` | `broadcast_binary()`, `broadcast_binary_sync()`; обработчики `speak_end`, `audio_ptt`, `context_update` |
+| `server/backend_app.py` | `_speak_via_ws()`, `_on_speak_end()`, `_on_audio_ptt()`, `_on_context_update()`, `_receive_voice_message()`; обновлены `_show_phrase()` и `_build_workflow_context()` |
+| `client/ws_client.py` | Параметр `on_binary`, метод `send_binary()`, хандлер `on_data` для binary frames |
+| `client/frontend_app.py` | Класс `_AudioPlayer`; `speak_start/end/cancel` в `_dispatch_ws()`; `_on_ws_binary()`; `_start_ptt()` + `_send_ptt_audio()`; `_poll_context()` |
+| `mods/ears.py` | Headless mode: `EARS_HEADLESS` → не запускает mic/keyboard на backend |
+| `config.py` | `EARS_HEADLESS: bool` — читается из `[ears] headless` в yuki.conf |
+
+---
+
+## 🔑 Ключевые архитектурные решения
+
+### TTS аудио через WS binary frames
+
+WebSocket поддерживает text и binary frames на одном соединении.
+
+```
+Backend._speak_via_ws()
+  → _ws_broadcast(speak_start)           # JSON: {speak_id, emotion, text, sample_rate}
+  → Thread: tts_client.speak_stream_ws()
+       → POST /tts/stream (port 8080)
+       → on_chunk(bytes) → ws_hub.broadcast_binary_sync(bytes)  # float32 PCM
+  → _ws_broadcast(speak_end)             # JSON: {speak_id}
+
+Frontend:
+  on_binary(data) → _player.push(data)  # sounddevice.OutputStream
+  speak_end → root.after(300ms) → ws.send(speak_end)  # подтверждение
+  speak_end → backend._on_speak_end() → on_done()
+```
+
+### `speak_stream_ws()` в tts_client
+
+Новая функция — та же логика что у `speak()`, но вместо `sd.OutputStream` вызывает `on_chunk(bytes)` для каждого HTTP-чанка из `/tts/stream`. Запускается в daemon thread.
+
+### Fallback без фронтенда
+
+Если `_ws_hub.connected_count == 0` — `on_done()` срабатывает через 200мс. Логика не зависает при запуске без фронтенда.
+
+### PTT на frontend
+
+`_start_ptt()` запускается при первом WS-коннекте (только один раз). `keyboard.on_press_key("space")` + `sd.InputStream` → накопление int16 → WAV base64 → `audio_ptt` → backend STT (Gemini API).
+
+### Window context polling
+
+`_poll_context()` — каждые 10с вызывает `core/window_utils.py` (ctypes) на frontend → `context_update`. Backend кэширует в `_frontend_context`, использует в `_build_workflow_context()` с fallback на локальный ctypes.
+
+### Headless ears
+
+`EARS_HEADLESS = _conf.get("ears", {}).get("headless", False)`. В headless → `setup()` не вешает `on_startup`, пункт меню = "🎙 PTT (на фронтенде)".
+
+---
+
+## 📡 Новые WS-типы
+
+### Backend → Frontend
+
+| Тип | Описание |
+|-----|----------|
+| `speak_start` | `{speak_id, emotion, shy, text, sample_rate}` — начало TTS |
+| `speak_end` | `{speak_id}` — backend закончил отправлять PCM |
+| `speak_cancel` | `{}` — прервать воспроизведение |
+
+### Frontend → Backend
+
+| Тип | Описание |
+|-----|----------|
+| `speak_end` | `{speak_id}` — frontend закончил воспроизведение |
+| `audio_ptt` | `{wav_b64, duration_sec}` — WAV 16kHz mono int16 |
+| `context_update` | `{title, exe, minutes}` — активное окно |
+
+---
+
+## ✅ Чек-лист
+
+- [x] `services/tts_client.py` — `speak_stream_ws()`
+- [x] `server/ws_protocol.py` — 5 новых констант
+- [x] `server/app.py` — binary broadcast + 3 новых handler
+- [x] `server/backend_app.py` — `_speak_via_ws`, `_on_speak_end`, `_on_audio_ptt`, `_on_context_update`
+- [x] `client/ws_client.py` — `on_binary` + `send_binary`
+- [x] `client/frontend_app.py` — `_AudioPlayer`, PTT, window polling, speak handlers
+- [x] `mods/ears.py` — headless mode
+- [x] `config.py` — `EARS_HEADLESS`
+- [x] `docs/BACKEND_FRONTEND.md` — обновлена
+
+---
+
+# Сессия: 12.04.2026 — Backend/Frontend Split
+
+## Контекст
+
+**Цель:** Разделить монолитную Юки на headless backend (FastAPI/WS) и тонкие фронтенды (сейчас — Tkinter, в будущем — Android).  
+**Ключевое требование:** Мод-система (YMP, HookRegistry, ModAPI) должна работать без изменений в обоих режимах.
+
+---
+
+## 📁 Новые файлы
+
+| Файл | Описание |
+|------|----------|
+| `server/__init__.py` | Пакет |
+| `server/scheduler.py` | `BackendScheduler` + `SchedulerProxy` — asyncio-планировщик, потокобезопасный |
+| `server/ws_protocol.py` | Константы типов WS-сообщений |
+| `server/app.py` | FastAPI + `WSConnectionManager` + WS endpoint + REST API |
+| `server/backend_app.py` | `BackendApp` без Tkinter (`CanvasProxy`, `BubbleProxy`, `SchedulerProxy`) |
+| `client/__init__.py` | Пакет |
+| `client/ws_client.py` | WS-клиент с авто-реконнектом и exponential backoff (3→6→12→...→60s) |
+| `client/frontend_app.py` | `FrontendApp` — тонкий Tkinter, управляется WS-сообщениями |
+| `backend.py` | Headless entry point: `python backend.py --port 7532` |
+| `frontend.py` | Frontend entry point: `python frontend.py ws://host:7532/ws` |
+| `app_combined.py` | Combined: backend в потоке + frontend в main thread |
+| `docs/BACKEND_FRONTEND.md` | Полная документация архитектуры |
+
+---
+
+## 🔧 Изменённые файлы
+
+| Файл | Что изменилось |
+|------|----------------|
+| `mascot.py` | Phase 1: запускает WS-сервер в background thread |
+| `app.py` | `self._sched`, override `_show_phrase`/`_set_emotion` с WS broadcast |
+| `mixins/pomo.py` | `root.after` → `_sched.after` |
+| `core/mods_loader.py` | `FakeMenu` класс; `ModAPI.schedule()`, `register_touch_zone` через `_sched` |
+| `services/plugplay.py` | `root.after` → `_sched.after` (3 строки) |
+
+---
+
+## 🔑 Ключевые архитектурные решения
+
+### SchedulerProxy как `self.root`
+
+```python
+self.root = SchedulerProxy(BackendScheduler(root=None))
+```
+
+Все 12 миксинов вызывают `self.root.after(ms, fn)` → работает через asyncio **без изменений в миксинах**. Элегантно и минимально инвазивно.
+
+### Thread-safe `_AsyncProxy`
+
+- Из asyncio-потока: `loop.call_later()` напрямую
+- Из стороннего потока (TG, STT): `loop.call_soon_threadsafe()` → `call_later` внутри loop
+- Cancel-race закрыт: если job отменён пока в очереди — handle немедленно отменяется в `_schedule_in_loop`
+
+### FakeMenu для модов через сеть
+
+Моды вызывают `menu.add_command(label=..., command=...)` на `FakeMenu` → backend пересылает items по WS → frontend строит реальный `tk.Menu` → `menu_action` → callback на backend.
+
+---
+
+## 🐛 Исправленные баги (3 раунда code review)
+
+| # | Серьёзность | Проблема | Файл |
+|---|-------------|---------|------|
+| 1 | Critical | Deadlock в WS handler (`broadcast_sync` из asyncio loop) | `server/app.py` |
+| 2 | Critical | `asyncio.Lock()` создавался вне event loop (Python 3.10+) | `server/app.py` |
+| 3 | Critical | `_sync_lock` не существовал в `__init__` → `AttributeError` при первом подключении | `server/app.py` |
+| 4 | Critical | Cancel-race в cross-thread scheduling: отменённый job всё равно срабатывал | `server/scheduler.py` |
+| 5 | Critical | `threading.Timer` fallback хранил `None` вместо Timer → неотменяем | `server/scheduler.py` |
+| 6 | Medium | `asyncio.get_event_loop()` deprecated в Python 3.12+ | `server/scheduler.py` |
+| 7 | Medium | Timer callbacks выполнялись в случайном потоке вместо asyncio loop | `server/scheduler.py` |
+| 8 | Medium | `BubbleProxy.show()` отправлял неверный тип сообщения | `server/backend_app.py` |
+| 9 | Medium | `_trigger_touch_from_ws` игнорировал `ticks` параметр | `server/backend_app.py` |
+| 10 | Medium | Duplicate blink/stretch timers при реконнекте | `client/frontend_app.py` |
+| 11 | Medium | Backoff сбрасывался даже при мгновенном disconnect | `client/ws_client.py` |
+| 12 | Low | `import random`, `_pending_menu_callbacks` — мёртвый код | `client/frontend_app.py` |
+| 13 | Low | Позиция меню ПКМ была устаревшей (текущий курсор вместо позиции клика) | `client/frontend_app.py` |
+
+---
+
+## 📡 WS-протокол (15 типов сообщений Backend→Frontend, 8 Frontend→Backend)
+
+Полная документация: [BACKEND_FRONTEND.md](BACKEND_FRONTEND.md)
+
+---
+
+## ✅ Чек-лист
+
+- [x] `server/` — scheduler, ws_protocol, app, backend_app
+- [x] `client/` — ws_client, frontend_app
+- [x] `backend.py`, `frontend.py`, `app_combined.py`
+- [x] `mascot.py` Phase 1 (монолит + WS сервер)
+- [x] Все миксины работают без изменений
+- [x] Мод-система (YMP, FakeMenu, touch zones) работает через сеть
+- [x] `dialogue_open`/`dialogue_close`/`balance_update`/`mic_state` — все WS-сообщения обработаны
+- [x] 3 раунда code review + все баги закрыты
+
+---
+
 # 📝 Сессия изменений: 27.03.2026
 
 ## Контекст сессии

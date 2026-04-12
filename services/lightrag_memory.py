@@ -325,6 +325,21 @@ def flush_pending() -> None:
                 log.debug(f"[lightrag] flush ok: {len(items)} наблюдений")
                 # Инвалидируем кэш запросов
                 _invalidate_query_cache()
+
+                # Sync with hybrid memory
+                try:
+                    from services.hybrid_memory import get_memory
+                    hybrid = get_memory()
+                    hybrid.flush_pending()  # push pending to graph
+
+                    # Запускаем консолидацию если время сна
+                    from services.sleep_consolidation import is_sleep_time
+                    if is_sleep_time():
+                        log.debug("[lightrag] время сна — запускаю консолидацию")
+                        from services.sleep_consolidation import run_sleep_consolidation
+                        threading.Thread(target=run_sleep_consolidation, daemon=True).start()
+                except Exception as e:
+                    log.debug(f"[lightrag] hybrid sync error: {e}")
             else:
                 log.debug("[lightrag] flush failed, оставляем в буфере")
         except Exception as e:

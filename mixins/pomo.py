@@ -37,7 +37,7 @@ class PomoMixin:
         if not self._pomo_running:
             return
         if self._pomo_paused:
-            self._pomo_tick_job = self.root.after(1000, self._pomo_tick)
+            self._pomo_tick_job = self._sched.after(1000, self._pomo_tick)
             return
         self._pomo_remaining -= 1
         self._update_timer_label()
@@ -48,13 +48,13 @@ class PomoMixin:
                 obsidian.save_pomo_today(self._pomo_today)
                 text, emotion = POMODORO_PHRASES["work_end"]
                 self._show_phrase(text, emotion)
-                self.root.after(5500, self._pomo_start_break)
+                self._sched.after(5500, self._pomo_start_break)
             else:
                 text, emotion = POMODORO_PHRASES["break_end"]
                 self._show_phrase(text, emotion)
-                self.root.after(5500, self._pomo_start_work)
+                self._sched.after(5500, self._pomo_start_work)
             return
-        self._pomo_tick_job = self.root.after(1000, self._pomo_tick)
+        self._pomo_tick_job = self._sched.after(1000, self._pomo_tick)
 
     def _update_timer_label(self) -> None:
         if not self._pomo_running:
@@ -85,7 +85,7 @@ class PomoMixin:
         self._pomo_running = False
         self._pomo_paused  = False
         if self._pomo_tick_job:
-            self.root.after_cancel(self._pomo_tick_job)
+            self._sched.cancel(self._pomo_tick_job)
             self._pomo_tick_job = None
         self._cancel_game_check()
         self.canvas.itemconfigure(self._timer_item, text="")
@@ -95,11 +95,11 @@ class PomoMixin:
 
     def _schedule_game_check(self) -> None:
         delay = random.randint(GAME_CHECK_MIN, GAME_CHECK_MAX)
-        self._game_check_job = self.root.after(delay, self._check_gaming)
+        self._game_check_job = self._sched.after(delay, self._check_gaming)
 
     def _cancel_game_check(self) -> None:
         if self._game_check_job:
-            self.root.after_cancel(self._game_check_job)
+            self._sched.cancel(self._game_check_job)
             self._game_check_job = None
 
     def _check_gaming(self) -> None:
@@ -112,9 +112,9 @@ class PomoMixin:
             def _on_llm(text, emotion, text2, emotion2):
                 if text is None:
                     t, e = random.choice(GAMING_DURING_WORK)
-                    self.root.after(0, lambda: self._show_phrase(t, e))
+                    self._sched.after(0, lambda: self._show_phrase(t, e))
                 else:
-                    self.root.after(0, lambda: self._show_phrase(text, emotion or "angry"))
+                    self._sched.after(0, lambda: self._show_phrase(text, emotion or "angry"))
             generate_phrase("distracted", _on_llm,
                             window_title=title, window_exe=exe)
         self._schedule_game_check()

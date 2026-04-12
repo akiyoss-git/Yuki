@@ -1,6 +1,6 @@
 # Документация Юки
 
-**Последнее обновление:** 04.04.2026
+**Последнее обновление:** 12.04.2026
 
 ---
 
@@ -8,6 +8,7 @@
 
 | Файл | Описание |
 |------|----------|
+| [BACKEND_FRONTEND.md](BACKEND_FRONTEND.md) | **Backend/Frontend split** — архитектура, WS-протокол, режимы запуска |
 | [YMP_PROTOCOL.md](YMP_PROTOCOL.md) | Yuki Mod Protocol — создание модов, API хуков |
 | [YUKI_MODULAR_ARCHITECTURE.md](YUKI_MODULAR_ARCHITECTURE.md) | Архитектура проекта |
 | [ENV_SETUP.md](ENV_SETUP.md) | Настройка yuki.conf, ключи API, LightRAG |
@@ -53,8 +54,14 @@ pip install -r requirements.txt
 copy yuki.conf.example yuki.conf
 # Заполнить yuki.conf
 
-# Запустить
-python app.py
+# Запустить (монолит — как раньше)
+python mascot.py
+
+# Запустить headless backend
+python backend.py --port 7532
+
+# Запустить только frontend (если backend уже запущен)
+python frontend.py ws://localhost:7532/ws
 ```
 
 ---

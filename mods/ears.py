@@ -270,12 +270,19 @@ def _stop():
 
 
 def setup(api):
-    @api.on("startup")
-    def on_startup():
-        _start(api)
+    # В headless-режиме (backend.py) PTT работает на стороне frontend'а
+    from config import EARS_HEADLESS
+
+    if not EARS_HEADLESS:
+        @api.on("startup")
+        def on_startup():
+            _start(api)
 
     @api.on("right_click_menu")
     def on_menu(menu):
-        label = "🎙 Выключить PTT" if _running else f"🎤 Включить PTT ({_PTT_KEY})"
-        command = _stop if _running else lambda: _start(api)
-        menu.add_command(label=label, command=command)
+        if EARS_HEADLESS:
+            menu.add_command(label="🎙 PTT (на фронтенде)", command=lambda: None)
+        else:
+            label = "🎙 Выключить PTT" if _running else f"🎤 Включить PTT ({_PTT_KEY})"
+            command = _stop if _running else lambda: _start(api)
+            menu.add_command(label=label, command=command)

@@ -217,10 +217,10 @@ class PlugPlayManager:
                 mod_manager.enable_mod(mod_name)
 
                 # Небольшая задержка перед перезагрузкой
-                self._app.root.after(500, lambda: self._reload_mods())
+                self._app._sched.after(500, lambda: self._reload_mods())
 
-        # Вызываем в главном потоке
-        self._app.root.after(0, _react)
+        # Вызываем в главном потоке (или через _sched в headless-режиме)
+        self._app._sched.after(0, _react)
 
     def _reload_mods(self) -> None:
         """Перезагружает модули после добавления нового."""
@@ -250,7 +250,7 @@ class PlugPlayManager:
                 mod_manager.reload_single(mod_name)
 
         # Небольшая задержка чтобы файл успел записаться
-        self._app.root.after(1000, _reload)
+        self._app._sched.after(1000, _reload)
 
     def get_initial_mods(self) -> Set[str]:
         """Возвращает начальный набор модулей."""
@@ -273,7 +273,7 @@ def init_plugplay(app) -> Optional[PlugPlayManager]:
     Инициализирует Plug & Play менеджер.
 
     Args:
-        app: Экземпляр MascotApp
+        app: Экземпляр BackendApp
 
     Returns:
         PlugPlayManager или None если watchdog не установлен

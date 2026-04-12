@@ -1,0 +1,722 @@
+"""
+BackendApp — Юки без Tkinter.
+
+Содержит всю логику: LLM, память, Telegram, музыка, погода,
+мод-система, YMP, Помодоро, диалог — но без рендеринга.
+
+Вместо tkinter root использует SchedulerProxy → asyncio.
+Вместо canvas — CanvasProxy (no-op).
+Вместо SpeechBubble — BubbleProxy (WS broadcast).
+
+Запуск:
+    python backend.py
+"""
+from __future__ import annotations
+
+import logging
+import random
+import threading
+from typing import Any, Callable, Optional
+
+from config import (
+    MEMORY_BACKEND,
+    SHY_EMOTIONS,
+    VERY_SHY_CHANCE,
+    WEATHER_CITY,
+)
+from core import log
+from core.mods_loader import load_mods
+from mixins.away import AwayMixin
+from mixins.dialogue import DialogueMixin
+from mixins.mods_manager import ModsManagerMixin
+from mixins.periodic import PeriodicMixin
+from mixins.phrases import PhrasesMixin
+from mixins.poke import PokeMixin
+from mixins.pomo import PomoMixin
+from mixins.tg import TgMixin
+from mixins.ymp_integration import YMPIntegrationMixin
+from server.scheduler import BackendScheduler, SchedulerProxy
+from services import music, obsidian, tg_bot, weather
+from services.llm import (
+    MEMORY_UPDATE_EVERY,
+    on_balance_update,
+    update_memory,
+)
+from services.mod_manager import init_mod_manager
+from services.plugplay import init_plugplay
+
+
+# ---------------------------------------------------------------------------
+# CanvasProxy — заглушка вместо tkinter.Canvas
+# ---------------------------------------------------------------------------
+
+class CanvasProxy:
+    """No-op прокси для tkinter.Canvas. Тихо игнорирует все вызовы."""
+
+    def itemconfigure(self, *args, **kwargs) -> None:
+        pass
+
+    def coords(self, *args, **kwargs) -> None:
+        pass
+
+    def create_image(self, *args, **kwargs) -> int:
+        return 0
+
+    def create_text(self, *args, **kwargs) -> int:
+        return 0
+
+    def create_rectangle(self, *args, **kwargs) -> int:
+        return 0
+
+    def create_polygon(self, *args, **kwargs) -> int:
+        return 0
+
+    def create_line(self, *args, **kwargs) -> int:
+        return 0
+
+    def delete(self, *args, **kwargs) -> None:
+        pass
+
+    def bbox(self, item) -> tuple:
+        return (0, 0, 100, 20)
+
+    def tag_bind(self, *args, **kwargs) -> None:
+        pass
+
+    def after(self, delay_ms: int, fn: Callable, *args) -> str:
+        # Делегируем в BackendScheduler если он доступен через глобальный экземпляр
+        app = get_backend_app()
+        if app is not None:
+            return app._sched.after(delay_ms, fn, *args)
+        logging.getLogger("yuki.canvas").debug(
+            "[canvas] after() вызван до инициализации BackendApp — игнорируем"
+        )
+        return ""
+
+    def pack(self, *args, **kwargs) -> None:
+        pass
+
+    def bind(self, *args, **kwargs) -> None:
+        pass
+
+
+# ---------------------------------------------------------------------------
+# BubbleProxy — WS broadcast вместо рендеринга пузыря
+# ---------------------------------------------------------------------------
+
+class BubbleProxy:
+    """Транслирует bubble события в WebSocket вместо рисования."""
+
+    def __init__(self, ws_hub: Any) -> None:
+        self._ws = ws_hub  # WSConnectionManager или None
+
+    def show(self, text: str) -> None:
+        self._broadcast({"type": "show_phrase", "text": text, "emotion": "neutral", "shy": "not shy"})
+
+    def hide(self, cancel: bool = False) -> None:
+        self._broadcast({"type": "bubble_hide"})
+
+    def cancel_hide(self) -> None:
+        pass  # нет таймера скрытия на backend
+
+    def _broadcast(self, msg: dict) -> None:
+        if self._ws:
+            try:
+                self._ws.broadcast_sync(msg)
+            except Exception:
+                pass
+
+
+# ---------------------------------------------------------------------------
+# BackendApp — основной класс
+# ---------------------------------------------------------------------------
+
+class BackendApp(
+    TgMixin,
+    PhrasesMixin,
+    AwayMixin,
+    PokeMixin,
+    DialogueMixin,
+    PomoMixin,
+    PeriodicMixin,
+    ModsManagerMixin,
+    YMPIntegrationMixin,
+):
+    """Юки без Tkinter. Все UI-операции либо игнорируются, либо идут через WS."""
+
+    def __init__(self, ws_hub: Any = None) -> None:
+        global _app_instance
+        _app_instance = self
+
+        self._ws_hub = ws_hub
+
+        # Аудио-стриминг к фронтенду
+        self._frontend_context: dict = {}          # кэш от context_update
+        self._pending_speak: dict[str, Any] = {}   # speak_id → on_done callback
+        self._pending_speak_lock = threading.Lock()
+        self._speak_counter = 0
+
+        # Планировщик без Tkinter (asyncio)
+        self._sched_impl = BackendScheduler(root=None)
+        self._sched = self._sched_impl
+
+        # root = SchedulerProxy — все self.root.after() в миксинах работают
+        self.root = SchedulerProxy(self._sched_impl)
+
+        # canvas = CanvasProxy — все self.canvas.* no-op
+        self.canvas = CanvasProxy()
+
+        # bubble = BubbleProxy — транслирует в WS
+        self.bubble = BubbleProxy(ws_hub)
+
+        # win_w нужен для обратной совместимости с некоторыми миксинами
+        self.win_w = 370
+
+        # ── State init ────────────────────────────────────────────────────────
+
+        _saved_mood = obsidian.load_mood()
+        self._current_emotion = _saved_mood
+        self._current_shy = "not shy"
+
+        # blink / stretch state — не используются, но поля нужны для миксинов
+        self._current_hands: tuple = ()
+        self._sprite_size = None
+        self._blink_job = None
+        self._fade_job = None
+        self._stretch_job = None
+        self._stretching = False
+        self._stretch_hands: tuple = ()
+
+        self._llm_busy = False
+        self._emotion_job: Optional[str] = None
+
+        self._pomo_running = False
+        self._pomo_phase = "idle"
+        self._pomo_remaining = 0
+        self._pomo_sessions = 0
+        self._pomo_paused = False
+        self._pomo_tick_job: Optional[str] = None
+        self._game_check_job: Optional[str] = None
+
+        self._timer_item = 0  # CanvasProxy item id (no-op)
+        self._timer_bg = 0
+
+        self._observations: list = []
+
+        self._watch_current_title = ""
+        self._watch_session_ticks = 0
+        self._playing_current_title = ""
+        self._playing_session_ticks = 0
+
+        self._away = False
+        self._sleeping = False
+        self._sleeping_tg_messages: list = []
+        self._sleep_wakeup_job: Optional[str] = None
+        self._morning_greet_job: Optional[str] = None
+        self._idle_tg_job: Optional[str] = None
+        self._away_since: Optional[float] = None
+
+        self._current_fg_exe = ""
+        self._current_music_track = ""
+        self._music_mod_handled = False
+        self._watch_mod_handled = False
+        self._mod_touch_zones: list = []
+
+        self._touch_zone = ""
+        self._touch_zone_ticks = 0
+        self._touch_tick_job: Optional[str] = None
+        self._touch_reset_job: Optional[str] = None
+        self._head_comfort = 0
+        self._head_comfort_reset_job: Optional[str] = None
+
+        self._poke_level = 0
+        self._poke_reset_job: Optional[str] = None
+        self._poke_sulk_job: Optional[str] = None
+
+        self._dialogue_active = False
+        self._dialogue_timeout_job: Optional[str] = None
+        self._dialogue_sulking = False
+        self._dialogue_sulk_job: Optional[str] = None
+        self._dialogue_history: list = []
+        self._dialogue_msg_count = 0
+        self._dialogue_session_job: Optional[str] = None
+
+        self._tg_notify_job: Optional[str] = None
+
+        self._balance_max = 500.0
+        self._pomo_today = obsidian.load_pomo_today()
+
+        # ── Services init ─────────────────────────────────────────────────────
+
+        obsidian.init_vault()
+        self._init_lightrag()
+        obsidian.set_milestone_callback(self._on_music_milestone)
+        self._check_relationship_absence()
+
+        music.start_polling(self.root, on_tick=self._on_music_tick)
+        weather.start_polling(self.root, city=WEATHER_CITY)
+
+        self.root.after(3000, self._load_pending_reminders)
+        self.root.after(4000, self._check_birthdays)
+        self.root.after(5000, self._schedule_diary_check)
+
+        on_balance_update(
+            lambda b: self.root.after(0, lambda: self._on_balance_change(b))
+        )
+
+        # Telegram бот
+        tg_bot.start(self._on_tg_message, on_photo=self._on_tg_photo)
+
+        # Mods
+        registry, api = load_mods(self)
+        init_mod_manager(self, registry, api)
+        init_plugplay(self)
+
+        # YMP
+        self.ymp_init()
+
+        self.root.after(2000, lambda: self._hook_registry.fire("startup"))
+
+        self._schedule_phrase()
+        self.root.after(1500, self._startup_greeting)
+        self.root.after(15_000, self._start_watch_polling)
+        self.root.after(7_000, self._start_app_polling)
+
+        if MEMORY_BACKEND == "lightrag":
+            self.root.after(60_000, self._lightrag_periodic_flush)
+
+        if MEMORY_BACKEND == "hybrid":
+            from services import sleep_consolidation
+            self.root.after(300_000, lambda: sleep_consolidation.schedule_sleep_consolidation(self.root))
+
+        self._save_launch_date()
+
+        log.debug("[backend] BackendApp инициализирован")
+
+    # ── Overrides ─────────────────────────────────────────────────────────────
+
+    def _set_emotion(self, emotion: str, shy_level: str) -> None:
+        """Устанавливает эмоцию (без рендеринга спрайта) + WS broadcast."""
+        if getattr(self, "_sleeping", False):
+            return
+
+        from datetime import datetime
+        self._last_emotion_change_ts = datetime.now()
+
+        self._current_emotion = emotion
+        self._current_shy = shy_level
+        obsidian.save_mood(emotion)
+
+        # WS broadcast
+        self._ws_broadcast({"type": "set_emotion", "emotion": emotion, "shy": shy_level})
+
+    def _show_phrase(self, text: str, emotion: str, shy_level: str = "not shy",
+                     text2=None, emotion2=None) -> None:
+        """Показывает фразу через WS (без Tkinter bubble). TTS стримится на frontend."""
+        shy = "shy" if emotion in SHY_EMOTIONS else shy_level
+        if emotion in SHY_EMOTIONS and random.random() < VERY_SHY_CHANCE:
+            shy = "very shy"
+
+        self._set_emotion(emotion, shy)
+        self._save_emotion_tracking(text, emotion)
+
+        def _on_tts_done():
+            self._cancel_emotion_reset()
+            if text2 and emotion2:
+                shy2 = "shy" if emotion2 in SHY_EMOTIONS else "not shy"
+                self._set_emotion(emotion2, shy2)
+                self._ws_broadcast({"type": "show_phrase2", "text2": text2, "emotion2": emotion2})
+                self._speak_via_ws(
+                    text2, emotion2, shy2,
+                    on_done=lambda: self.root.after(0, lambda: self._set_emotion("neutral", "not shy")),
+                )
+            else:
+                self._set_emotion("neutral", "not shy")
+
+        self._speak_via_ws(text, emotion, shy,
+                           on_done=lambda: self.root.after(0, _on_tts_done))
+
+    def _speak_via_ws(self, text: str, emotion: str, shy: str = "not shy",
+                      on_done: Optional[Callable] = None) -> None:
+        """Стримит TTS аудио на frontend через WS binary frames."""
+        from services import tts_client
+
+        # Нет подключённого фронтенда — on_done сразу через небольшую паузу
+        if not self._ws_hub or self._ws_hub.connected_count == 0:
+            if on_done:
+                self.root.after(200, on_done)
+            return
+
+        with self._pending_speak_lock:
+            self._speak_counter += 1
+            speak_id = str(self._speak_counter)
+            if on_done:
+                self._pending_speak[speak_id] = on_done
+
+        # speak_start — frontend показывает bubble и запускает плеер
+        self._ws_broadcast({
+            "type": "speak_start",
+            "speak_id": speak_id,
+            "emotion": emotion,
+            "shy": shy,
+            "text": text,
+            "sample_rate": 24000,
+        })
+
+        # Стримим PCM chunks в отдельном потоке
+        def _stream():
+            def on_chunk(chunk: bytes):
+                if self._ws_hub:
+                    self._ws_hub.broadcast_binary_sync(chunk)
+
+            def on_stream_done():
+                self._ws_broadcast({"type": "speak_end", "speak_id": speak_id})
+
+            tts_client.speak_stream_ws(text, emotion, on_chunk=on_chunk, on_done=on_stream_done)
+
+        threading.Thread(target=_stream, daemon=True).start()
+
+    def _update_timer_label(self) -> None:
+        """Рассылает состояние таймера через WS."""
+        if not self._pomo_running:
+            self._ws_broadcast({"type": "timer_update", "text": "", "visible": False})
+            return
+        mins = self._pomo_remaining // 60
+        secs = self._pomo_remaining % 60
+        icon = "🍅" if self._pomo_phase == "work" else "☕"
+        pause_mark = " ⏸" if self._pomo_paused else ""
+        text = f"{icon} {mins:02d}:{secs:02d}{pause_mark}"
+        self._ws_broadcast({"type": "timer_update", "text": text, "visible": True})
+
+    def _set_recording(self, active: bool) -> None:
+        self._ws_broadcast({"type": "mic_state", "recording": active})
+
+    def _cancel_emotion_reset(self) -> None:
+        if self._emotion_job:
+            self._sched.cancel(self._emotion_job)
+            self._emotion_job = None
+
+    def _on_balance_change(self, balance_rub: float) -> None:
+        self._ws_broadcast({"type": "balance_update", "value": balance_rub})
+
+    def _ws_broadcast(self, msg: dict) -> None:
+        """Рассылает WS событие всем подключённым фронтендам."""
+        if self._ws_hub:
+            try:
+                self._ws_hub.broadcast_sync(msg)
+            except Exception:
+                pass
+
+    def get_state_sync(self) -> dict:
+        """Возвращает dict для state_sync WS события."""
+        return {
+            "type": "state_sync",
+            "away": self._away,
+            "sleeping": self._sleeping,
+            "pomo_running": self._pomo_running,
+            "pomo_phase": self._pomo_phase,
+            "pomo_remaining": self._pomo_remaining,
+            "emotion": self._current_emotion,
+            "shy": self._current_shy,
+        }
+
+    # ── Touch events from WS ──────────────────────────────────────────────────
+
+    def _trigger_touch_from_ws(self, zone: str, ticks: int = 1) -> None:
+        """Обрабатывает touch событие от frontend клиента."""
+        if zone.startswith("mod:"):
+            try:
+                idx = int(zone[4:])
+                if 0 <= idx < len(self._mod_touch_zones):
+                    _, _, callback = self._mod_touch_zones[idx]
+                    callback(ticks)
+            except (ValueError, IndexError):
+                pass
+            return
+
+        # Стандартные зоны — через TouchMixin._trigger_touch
+        # TouchMixin не использует ticks напрямую (считает их внутри через _touch_tick)
+        trigger = getattr(self, "_trigger_touch", None)
+        if trigger:
+            trigger(zone)
+
+    def _on_speak_end(self, speak_id: str) -> None:
+        """Frontend закончил воспроизводить — стреляем on_done callback."""
+        with self._pending_speak_lock:
+            cb = self._pending_speak.pop(speak_id, None)
+        if cb:
+            self.root.after(0, cb)
+
+    def _on_audio_ptt(self, wav_b64: str, duration_sec: float) -> None:
+        """Frontend прислал PTT-аудио — транскрибируем через STT и обрабатываем."""
+        def _transcribe():
+            import base64
+            import tempfile
+            from pathlib import Path
+            from services import stt
+            tmp = tempfile.mktemp(suffix=".wav")
+            try:
+                Path(tmp).write_bytes(base64.b64decode(wav_b64))
+                text = stt.transcribe_file(tmp)
+                if text:
+                    log.debug(f"[backend] PTT распознано: {text!r}")
+                    self.root.after(0, lambda: self._receive_voice_message(text))
+                else:
+                    log.debug("[backend] PTT — пустой результат STT")
+            except Exception as e:
+                log.debug(f"[backend] PTT STT ошибка: {e}")
+            finally:
+                Path(tmp).unlink(missing_ok=True)
+
+        threading.Thread(target=_transcribe, daemon=True).start()
+
+    def _receive_voice_message(self, text: str) -> None:
+        """Обрабатывает транскрибированное голосовое сообщение как диалог."""
+        handler = getattr(self, "_process_dialogue_text", None)
+        if handler:
+            handler(text)
+        else:
+            self._on_dialogue_submit_text(text)
+
+    def _on_context_update(self, title: str, exe: str, minutes: int) -> None:
+        """Кэшируем контекст активного окна от frontend."""
+        self._frontend_context = {"title": title, "exe": exe, "minutes": minutes}
+
+    def _on_click_from_ws(self) -> None:
+        self._handle_poke()
+
+    def _on_hover_enter_from_ws(self) -> None:
+        self._hook_registry.fire("hover")
+
+    def _on_hover_leave_from_ws(self) -> None:
+        pass
+
+    def _on_dialogue_submit_text(self, text: str) -> None:
+        """Обрабатывает диалог от frontend клиента."""
+        # Имитируем _on_dialogue_submit
+        handler = getattr(self, "_process_dialogue_text", None)
+        if handler:
+            handler(text)
+        else:
+            # Fallback: прямая генерация фразы
+            from services.llm import generate_phrase
+            from config import SHY_EMOTIONS
+            import random
+            self._dialogue_history.append({"role": "user", "content": text})
+            self._llm_busy = True
+
+            def _cb(phrase, emotion, *_):
+                self._llm_busy = False
+                if phrase:
+                    em = emotion or "neutral"
+                    self._show_phrase(phrase, em)
+
+            generate_phrase("dialogue_reply", _cb,
+                            dialogue_history=self._dialogue_history)
+
+    # ── Stubs для UI методов ──────────────────────────────────────────────────
+
+    def _dialogue_show_entry(self) -> None:
+        """В backend-режиме: сообщаем frontend открыть input."""
+        self._ws_broadcast({"type": "dialogue_open"})
+
+    def _dialogue_hide_entry(self) -> None:
+        self._ws_broadcast({"type": "dialogue_close"})
+
+    def open_mods_manager(self) -> None:
+        """В backend-режиме: список модов доступен через REST API /api/mods."""
+        pass
+
+    def _pick_pose(self, emotion: str) -> tuple:
+        """BlinkStretchMixin метод — нужен для _set_emotion в PhrasesMixin."""
+        return ()
+
+    def _do_blink(self, *args) -> None:
+        """Анимация моргания — no-op в backend."""
+        pass
+
+    def _crossfade(self, emotion: str, shy_level: str, hands: tuple) -> None:
+        """Кроссфейд спрайта — no-op в backend."""
+        pass
+
+    def _schedule_blink(self) -> None:
+        pass
+
+    def _schedule_stretch(self) -> None:
+        pass
+
+    def _update_mood_indicator(self, emotion: str) -> None:
+        pass
+
+    def _init_mood_indicator(self, win_w: int) -> None:
+        pass
+
+    # ── LightRAG / Hybrid ─────────────────────────────────────────────────────
+
+    _LIGHTRAG_FLUSH_INTERVAL_MS = 15 * 60_000
+
+    def _lightrag_periodic_flush(self) -> None:
+        from services import lightrag_memory
+        if not self._dialogue_active and not self._llm_busy:
+            if lightrag_memory.pending_count() > 0:
+                lightrag_memory.flush_pending()
+            lightrag_memory.refresh_memory_context()
+        self.root.after(self._LIGHTRAG_FLUSH_INTERVAL_MS, self._lightrag_periodic_flush)
+
+    def _init_lightrag(self) -> None:
+        if MEMORY_BACKEND != "lightrag":
+            return
+        from config import (
+            LIGHTRAG_DIR, LIGHTRAG_LLM_MODEL, LIGHTRAG_LLM_QUERY_MODEL,
+            LIGHTRAG_LLM_BASE_URL, LIGHTRAG_LLM_API_KEY,
+            LIGHTRAG_EMBEDDING_MODEL, LIGHTRAG_EMBEDDING_DIM,
+            LIGHTRAG_EMBEDDING_BASE_URL, LIGHTRAG_EMBEDDING_API_KEY,
+        )
+        from services import lightrag_memory
+        ok = lightrag_memory.init(
+            working_dir=LIGHTRAG_DIR,
+            llm_model=LIGHTRAG_LLM_MODEL,
+            llm_base_url=LIGHTRAG_LLM_BASE_URL,
+            llm_api_key=LIGHTRAG_LLM_API_KEY,
+            llm_query_model=LIGHTRAG_LLM_QUERY_MODEL,
+            embedding_model=LIGHTRAG_EMBEDDING_MODEL,
+            embedding_dim=LIGHTRAG_EMBEDDING_DIM,
+            embedding_base_url=LIGHTRAG_EMBEDDING_BASE_URL,
+            embedding_api_key=LIGHTRAG_EMBEDDING_API_KEY,
+        )
+        if ok:
+            lightrag_memory.refresh_memory_context()
+
+    # ── Misc ──────────────────────────────────────────────────────────────────
+
+    def _record_observation(self, obs: str) -> None:
+        self._observations.append(obs)
+        if len(self._observations) >= MEMORY_UPDATE_EVERY:
+            batch = self._observations.copy()
+            self._observations.clear()
+            update_memory(batch)
+
+    def _build_workflow_context(self) -> dict:
+        from services import music, weather
+        from core.window_utils import detect_context, get_foreground_info, get_window_minutes
+        if self._away:
+            title = exe = ""
+            context = "idle"
+            window_minutes = 0
+        elif self._frontend_context:
+            # Используем контекст от frontend (ctypes работают на стороне фронтенда)
+            title = self._frontend_context.get("title", "")
+            exe = self._frontend_context.get("exe", "")
+            window_minutes = self._frontend_context.get("minutes", 0)
+            context = detect_context(title, exe)
+        else:
+            # Fallback: локальный ctypes (фронтенд ещё не прислал context_update)
+            title, exe = get_foreground_info()
+            context = detect_context(title, exe)
+            window_minutes = get_window_minutes(title, exe)
+
+        track = music.get_current_track()
+        track_str = ""
+        if track:
+            artist, song = track
+            track_str = f"{artist} — {song}" if artist else song
+
+        pomo_info = ""
+        if self._pomo_running:
+            phase_names = {"work": "работа", "break": "перерыв", "long_break": "длинный перерыв"}
+            phase = phase_names.get(self._pomo_phase, self._pomo_phase)
+            mins = self._pomo_remaining // 60
+            secs = self._pomo_remaining % 60
+            paused = " (на паузе)" if self._pomo_paused else ""
+            pomo_info = f"помодоро идёт: {phase}, осталось {mins:02d}:{secs:02d}{paused}"
+
+        lines = []
+        if title:
+            lines.append(f"Активное окно: «{title}» ({exe})")
+        if not self._away:
+            context_labels = {
+                "working": "работа / код / браузер по делу",
+                "distracted": "отвлёкся — игры или развлечения",
+                "watching": "смотрит кино или аниме",
+                "music": "слушает музыку",
+                "praise": "продуктивно работает",
+                "idle": "бездействует",
+            }
+            lines.append(f"Тип активности: {context_labels.get(context, context)}")
+        if track_str:
+            lines.append(f"Музыка: {track_str}")
+        if pomo_info:
+            lines.append(f"Помодоро: {pomo_info}")
+        w = weather.weather_str()
+        if w:
+            lines.append(f"Погода: {w}")
+
+        return {
+            "text": "\n".join(lines),
+            "track_str": track_str,
+            "window_title": title,
+            "window_exe": exe,
+            "window_minutes": window_minutes,
+            "weather": w,
+        }
+
+    def _check_relationship_absence(self) -> None:
+        import time
+        from services.llm import update_relationship
+        data = obsidian.load_relationship()
+        last_ts = data.get("last_message_ts", 0.0)
+        if last_ts > 0 and (time.time() - last_ts) > 86400:
+            update_relationship("absence")
+
+    def _save_launch_date(self) -> None:
+        import json as _json
+        from datetime import date
+        from pathlib import Path
+        state_path = Path(__file__).parent.parent / "launch_state.json"
+        today = date.today().isoformat()
+        try:
+            if state_path.exists():
+                data = _json.loads(state_path.read_text(encoding="utf-8"))
+                last = data.get("last_launch")
+                if last and last != today:
+                    try:
+                        days_ago = (date.today() - date.fromisoformat(last)).days
+                        if days_ago >= 3:
+                            self._away_days = days_ago
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        try:
+            state_path.write_text(
+                _json.dumps({"last_launch": today}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+        except Exception as e:
+            log.warning(f"[backend] не удалось сохранить дату запуска: {e}")
+
+    def _on_stt_ready(self) -> None:
+        pass
+
+    def _start_pomo(self) -> None:
+        self._pomo_running = True
+        self._pomo_paused = False
+        self._pomo_sessions = 0
+        self._pomo_start_work()
+
+    def _accept_apology(self) -> None:
+        # Делегируем к PokeMixin через MRO
+        super_method = getattr(super(), "_accept_apology", None)
+        if super_method:
+            super_method()
+
+    def stop_all_sources(self) -> None:
+        self.ymp_cleanup()
+
+
+# Глобальная ссылка для модов
+_app_instance: Optional["BackendApp"] = None
+
+
+def get_backend_app() -> Optional["BackendApp"]:
+    return _app_instance

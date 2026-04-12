@@ -196,6 +196,17 @@ def setup(api):
 
 ```
 my-personal-alt-girl/
+├── server/                    # Backend (headless)
+│   ├── scheduler.py           # BackendScheduler + SchedulerProxy
+│   ├── app.py                 # FastAPI + WSConnectionManager
+│   └── backend_app.py         # BackendApp без Tkinter
+├── client/                    # Frontend клиент
+│   ├── ws_client.py           # WS клиент с авто-реконнектом
+│   └── frontend_app.py        # FrontendApp (Tkinter)
+├── backend.py                 # Headless entry point
+├── frontend.py                # Frontend entry point
+├── app_combined.py            # Combined entry point
+├── mascot.py                  # Монолит (Phase 1, + WS сервер)
 ├── services/
 │   ├── mod_manager.py         # Менеджер модулей
 │   └── tts.py                 # TTS с XTTS поддержкой
@@ -210,7 +221,7 @@ my-personal-alt-girl/
 │   │       └── config.json
 │   ├── .enabled.json          # Включённые модули
 │   └── .mod_log.json          # Логи
-└── app.py                     # Обновлённый main
+└── app.py                     # Монолит MascotApp
 ```
 
 ---
@@ -307,9 +318,12 @@ def setup(api):
 - [ ] Статус в баланс-баре
 - [ ] Расширенные логи с цветами
 
-### Уровень 3 (📋 Планируется)
+### Уровень 3 (✅ Реализовано)
+- [x] **Рефакторинг на компоненты** — Backend/Frontend Split (12.04.2026)
+  - Backend headless: `python backend.py --port 7532`
+  - Frontend Tkinter: `python frontend.py ws://localhost:7532/ws`
+  - Android-ready WS протокол
 - [ ] Hot Swap сервисов (weather, music, stt/tts)
-- [ ] Рефакторинг на компоненты
 - [ ] UI для настройки параметров модулей
 
 ---

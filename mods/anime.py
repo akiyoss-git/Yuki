@@ -233,7 +233,8 @@ def _bg(fn, *args):
 
 def search_and_play(query: str) -> None:
     """Публичный API для поиска аниме по названию."""
-    from app import _app_instance
+    from server.backend_app import get_backend_app
+    _app_instance = get_backend_app()
 
     if _app_instance is None:
         return
@@ -250,7 +251,8 @@ def search_and_play(query: str) -> None:
 
 def play_random() -> None:
     """Публичный API для случайного аниме."""
-    from app import _app_instance
+    from server.backend_app import get_backend_app
+    _app_instance = get_backend_app()
 
     if _app_instance is None:
         return

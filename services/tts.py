@@ -79,6 +79,28 @@ def _speak_server(
         return False
 
 
+def _speak_server_capture(text: str, emotion: str = "neutral"):
+    """Синхронно захватить audio из TTS сервера.
+
+    Returns:
+        dict с ключами 'audio', 'sample_rate', 'duration' или None если ошибка
+    """
+    if not _tts_server_available:
+        return None
+    try:
+        from services import tts_client
+
+        result = tts_client.speak(text, emotion=emotion, capture_audio=True)
+        if result and isinstance(result, dict):
+            log.debug(f"[tts] захвачено {len(result['audio'])} bytes")
+            return result
+        log.debug("[tts] ошибка захвата - пустой результат")
+        return None
+    except Exception as e:
+        log.debug(f"[tts] ошибка захвата audio: {e}")
+        return None
+
+
 # ---------------------------------------------------------------------------
 # pyttsx3 Fallback
 # ---------------------------------------------------------------------------
@@ -200,6 +222,33 @@ def speak(
             break
 
     _q.put((text, on_done, emotion, on_start))
+
+
+def speak_and_capture(text: str, emotion: str = "neutral"):
+    """Синхронно синтезировать речь и вернуть raw PCM audio.
+
+    Это БЛОКИРУЮЩАЯ функция! Используется для отправки голоса в Telegram.
+    Не вызывайте из UI потока.
+
+    Args:
+        text: Текст для синтеза
+        emotion: Эмоция голоса
+
+    Returns:
+        dict с ключами 'audio' (bytes), 'sample_rate' (int), 'duration' (float)
+        или None если ошибка (сервер недоступен, пустой текст и т.д.)
+    """
+    if not text:
+        return None
+
+    # Инициализировать сервер если ещё не инициализирован
+    if not _tts_server_available:
+        _init_tts_server()
+
+    result = _speak_server_capture(text, emotion)
+    if result is None:
+        log.debug("[tts] capture_audio: сервер недоступен, нельзя вернуть audio")
+    return result
 
 
 def get_current_tts_engine() -> str:

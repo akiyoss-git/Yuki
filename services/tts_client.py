@@ -150,3 +150,55 @@ def speak(
     except Exception as e:
         log.debug(f"[xtts] ошибка: {e}")
         return False
+
+
+def speak_stream_ws(
+    text: str,
+    emotion: str = "neutral",
+    on_chunk: Optional[Callable[[bytes], None]] = None,
+    on_done: Optional[Callable[[], None]] = None,
+) -> bool:
+    """
+    Стримит TTS как float32 PCM chunks через callback.
+
+    on_chunk(bytes) вызывается для каждого чанка данных из HTTP-стрима.
+    on_done() вызывается по завершению (или ошибке).
+    Запускается в отдельном daemon thread — не блокирует event loop.
+    """
+    def _run():
+        try:
+            import requests
+
+            resp = requests.post(
+                f"{XTTS_URL}/tts/stream",
+                json={"text": text, "emotion": emotion},
+                stream=True,
+                timeout=60,
+            )
+            if not resp.ok:
+                log.debug(f"[xtts] speak_stream_ws ошибка: {resp.status_code} {resp.text[:100]}")
+                if on_done:
+                    try:
+                        on_done()
+                    except Exception:
+                        pass
+                return
+
+            for chunk in resp.iter_content(chunk_size=8192):
+                if chunk and on_chunk:
+                    try:
+                        on_chunk(chunk)
+                    except Exception as e:
+                        log.debug(f"[xtts] on_chunk error: {e}")
+
+        except Exception as e:
+            log.debug(f"[xtts] speak_stream_ws ошибка стрима: {e}")
+        finally:
+            if on_done:
+                try:
+                    on_done()
+                except Exception:
+                    pass
+
+    threading.Thread(target=_run, daemon=True).start()
+    return True

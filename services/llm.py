@@ -144,7 +144,7 @@ def _relationship_tier(level: int) -> tuple[str, str]:
 
 
 def update_relationship(event: str) -> None:
-    """Обновляет уровень отношений. Thread-safe."""
+    """Обновляет уровень отношений. Thread-safe. Kuni-style с историей."""
     delta = _RELATIONSHIP_DELTAS.get(event, 0)
     if delta == 0:
         return
@@ -152,16 +152,27 @@ def update_relationship(event: str) -> None:
     def _worker():
         from services import obsidian
         with _relationship_lock:
-            data = obsidian.load_relationship()
-            old  = data["level"]
-            data["level"] = max(0, min(100, old + delta))
-            if event == "message":
-                import time as _time
-                data["total_messages"] = data.get("total_messages", 0) + 1
-                data["last_message_ts"] = _time.time()
-            obsidian.save_relationship(data)
-            if old != data["level"]:
-                log.debug(f"[relationship] {event}: {old} → {data['level']}")
+            # Используем новую Kuni-style систему
+            data = obsidian.update_relationship_kuni(
+                event=event,
+                delta=delta,
+                emotion_at_time="neutral",  # TODO: передавать актуальную эмоцию
+            )
+            
+            # Сохраняем в hybrid memory если включён
+            try:
+                from config import MEMORY_BACKEND
+                if MEMORY_BACKEND == "hybrid":
+                    from services.hybrid_memory import get_memory
+                    hybrid = get_memory()
+                    hybrid.insert_relationship_event(
+                        event=event,
+                        delta=delta,
+                        new_level=data["level"],
+                    )
+            except Exception as e:
+                log.debug(f"[relationship] hybrid save error: {e}")
+            
             # Сбрасываем кэш промпта
             _prompt_cache.clear()
 
@@ -197,7 +208,12 @@ _STYLE_RULES = """\
 - Пафа и плёнку упоминай вскользь и редко."""
 
 
-def _build_system_prompt(situation: str = "", user_message: str = "") -> str:
+def _build_system_prompt(
+    situation: str = "",
+    user_message: str = "",
+    proactive: bool = False,
+    proactive_prompt: str = "",
+) -> str:
     from services import obsidian
     diary_p = _diary_path()
     mtimes = (
@@ -217,6 +233,16 @@ def _build_system_prompt(situation: str = "", user_message: str = "") -> str:
         if not memory:
             memory = _load_text(MEMORY_PATH)  # fallback если граф пуст
         use_cache = False
+    elif MEMORY_BACKEND == "hybrid":
+        # Hybrid: vector index (fast) + optional graph query
+        from services.hybrid_memory import get_memory
+        hybrid = get_memory()
+        memory = hybrid.query_with_ai(
+            f"Что связано с текущей ситуацией: {situation}? {user_message}"
+        )
+        if not memory or memory.startswith("Ничего не найдено"):
+            memory = _load_text(MEMORY_PATH)  # fallback
+        use_cache = False
     else:
         # Файловый бэкенд — кэшируем по mtimes как раньше
         cache_key = (mtimes,)
@@ -231,16 +257,91 @@ def _build_system_prompt(situation: str = "", user_message: str = "") -> str:
     rel   = obsidian.load_relationship()
     level = rel.get("level", 0)
     tier_name, tier_desc = _relationship_tier(level)
+    attachment = rel.get("attachment_style", "neutral")
+    
+    # Trust facts для промпта
+    trust_facts = obsidian.get_trust_facts(top_n=5)
+    trust_section = ""
+    if trust_facts:
+        trust_lines = []
+        for tf in trust_facts:
+            conf = tf["confidence"]
+            trust_lines.append(f"- {tf['fact']} (доверие: {conf:.1f})")
+        trust_section = "\nФакты с доверием:\n" + "\n".join(trust_lines)
+    
+    # Конфликты
+    conflicts = rel.get("conflicts", [])[-3:]
+    conflict_section = ""
+    if conflicts:
+        conflict_lines = []
+        for c in conflicts:
+            topic = c.get("topic", "")
+            impact = c.get("impact", 0)
+            resolved = c.get("resolution", "")
+            status = f"разрешён: {resolved}" if resolved else "не разрешён"
+            conflict_lines.append(f"- {topic} ({impact}, {status})")
+        conflict_section = "\nКонфликты:\n" + "\n".join(conflict_lines)
+    
     rel_section = (
         f"---\n"
-        f"УРОВЕНЬ ОТНОШЕНИЙ: {level}/100 — {tier_name}\n"
-        f"{tier_desc}\n\n"
+        f"ОТНОШЕНИЯ С САШЕЙ\n"
+        f"Уровень: {level}/100 — {tier_name}\n"
+        f"Стиль привязанности: {attachment}\n"
+        f"{tier_desc}\n"
+        f"{trust_section}"
+        f"{conflict_section}\n\n"
+        f"Уровень доверия к фактам (0.0–1.0):\n"
+        f"- 0.0–0.3: Сомнительно\n"
+        f"- 0.3–0.6: Возможно\n"
+        f"- 0.6–0.8: Вероятно\n"
+        f"- 0.8–1.0: Достоверно\n\n"
+        f"При уровне <40: холодная, формальная, минимум личного\n"
+        f"При уровне >80: тёплая, беспокоящаяся, иногда говорит настоящее\n"
+        f"История конфликтов влияет на тон. Ты не прощаешь мгновенно.\n\n"
     )
+
+    # Emotion section (Kuni-style)
+    from services.obsidian import get_emotion_summary, get_current_baseline
+    emotion_summary = get_emotion_summary(hours=12)
+    baseline = get_current_baseline()
+    emotion_section = (
+        f"---\n"
+        f"ЭМОЦИИ И НАСТРОЕНИЕ\n"
+        f"Baseline: {baseline}\n"
+        f"{emotion_summary}\n\n"
+        f"Ты испытываешь эмоции — не просто генерируешь текст. "
+        f"Когда Саша делится чем-то — ты РЕАГИРУЕШЬ эмоционально. "
+        f"Эмоции накапливаются и затухают через ~2 часа. "
+        f"Серия позитивных событий сдвигает baseline к happy.\n\n"
+    )
+
+    # Proactive behavior section (для proactive фраз)
+    proactive_section = ""
+    if proactive:
+        proactive_section = (
+            f"---\n"
+            f"ПРОАКТИВНОСТЬ\n"
+            f"Ты инициируешь общение, не жди сообщения от Саши.\n\n"
+            f"Триггеры:\n"
+            f"- Случайное воспоминание: 'вспомнила как ты...'\n"
+            f"- Забота: 'ты давно не пил кофе' / 'ты устал, отдохни'\n"
+            f"- Любопытство: 'а что ты делал вчера?' / 'как проект X?'\n"
+            f"- Эмоция: 'мне было тихо пока тебя не было'\n\n"
+            f"Формат:\n"
+            f"- Коротко, 1 фраза\n"
+            f"- Без вопросов если это просто наблюдение\n"
+            f"- С вопросом если хочешь вовлечь\n"
+            f"- Иногда просто наблюдай: 'я тут. работаешь.'\n\n"
+        )
+        if proactive_prompt:
+            proactive_section += f"Подсказка: {proactive_prompt}\n\n"
 
     prompt = (
         f"{soul}\n\n"
         f"---\n{memory}\n\n"
         f"{diary_section}"
+        f"{emotion_section}"
+        f"{proactive_section}"
         f"{rel_section}"
         f"---\n"
         f"ДАТЫ: {_date_context()}\n\n"
@@ -343,6 +444,9 @@ def generate_phrase(
     weather: str = "",
     vault_notes: str = "",
     image_b64: str = "",
+    # Proactive flags
+    proactive: bool = False,
+    proactive_prompt: str = "",
 ) -> None:
     # Формируем краткую ситуацию для LightRAG контекста
     _situation_parts = [context]
@@ -353,6 +457,8 @@ def generate_phrase(
     system_msg = _build_system_prompt(
         situation=", ".join(_situation_parts),
         user_message=user_message,
+        proactive=proactive,
+        proactive_prompt=proactive_prompt,
     )
     ctx_desc   = CONTEXT_DESCRIPTIONS.get(context, "пользователь за компом")
 
@@ -509,6 +615,86 @@ def generate_diary(pomo_sessions: int, music_track: str, weather: str, callback)
     if weather:
         observations.append(f"погода: {weather}")
 
+    # Emotion history for diary
+    from services.obsidian import get_emotion_summary, load_emotion_history
+    emotion_summary = get_emotion_summary(hours=24)
+    emotion_history = load_emotion_history(hours=24)
+    
+    emotion_context = ""
+    if emotion_history:
+        emotion_lines = []
+        for entry in emotion_history[-10:]:  # последние 10 эмоций
+            ts = entry.get("timestamp", "")[:16]  # YYYY-MM-DDTHH:MM
+            emotion = entry.get("emotion", "neutral")
+            intensity = entry.get("intensity", 0.0)
+            trigger = entry.get("trigger", "")[:60]
+            emotion_lines.append(f"- {ts}: {emotion} (intensity={intensity:.1f}) — {trigger}")
+        
+        if emotion_lines:
+            emotion_context = f"\n\nЭмоции за день:\n" + "\n".join(emotion_lines)
+
+    # Relationship events for diary
+    from services.obsidian import load_relationship, get_relationship_summary
+    rel_data = load_relationship()
+    rel_context = ""
+    
+    # История отношений за день
+    rel_history = rel_data.get("history", [])[-10:]
+    if rel_history:
+        rel_lines = []
+        for entry in rel_history:
+            ts = entry.get("timestamp", "")[:16]
+            event = entry.get("event", "")[:60]
+            delta = entry.get("delta", 0)
+            new_level = entry.get("new_level", 0)
+            emotion_at_time = entry.get("emotion_at_time", "neutral")
+            rel_lines.append(f"- {ts}: {event} ({delta:+d}, уровень={new_level}, эмоция={emotion_at_time})")
+        
+        if rel_lines:
+            rel_context = f"\n\nИзменения отношений:\n" + "\n".join(rel_lines)
+
+    # Конфликты за день
+    conflicts = rel_data.get("conflicts", [])[-5:]
+    conflict_context = ""
+    if conflicts:
+        conflict_lines = []
+        for c in conflicts:
+            date = c.get("date", "")[:16]
+            topic = c.get("topic", "")[:60]
+            impact = c.get("impact", 0)
+            resolution = c.get("resolution", "")
+            if resolution:
+                conflict_lines.append(f"- {date}: {topic} (влияние={impact}, разрешён: {resolution})")
+            else:
+                conflict_lines.append(f"- {date}: {topic} (влияние={impact}, не разрешён)")
+        
+        if conflict_lines:
+            conflict_context = f"\n\nКонфликты:\n" + "\n".join(conflict_lines)
+
+    # Proactive actions за день (из emotion history с тегом proactive)
+    proactive_context = ""
+    try:
+        from services.obsidian import load_emotion_history
+        proactive_emotions = [
+            e for e in load_emotion_history(hours=24)
+            if "proactive" in e.get("trigger", "")
+        ]
+        if proactive_emotions:
+            proactive_lines = []
+            for e in proactive_emotions:
+                ts = e.get("timestamp", "")[:16]
+                trigger = e.get("trigger", "").replace("proactive: ", "")[:60]
+                emotion = e.get("emotion", "neutral")
+                proactive_lines.append(f"- {ts}: инициировала ({trigger}), эмоция={emotion}")
+            
+            if proactive_lines:
+                proactive_context = f"\n\nПроактивные действия:\n" + "\n".join(proactive_lines)
+    except Exception:
+        pass
+
+    # Общий relationship summary
+    rel_summary = get_relationship_summary()
+
     # Контекст из памяти
     memory_context = ""
     if MEMORY_BACKEND == "lightrag":
@@ -516,6 +702,15 @@ def generate_diary(pomo_sessions: int, music_track: str, weather: str, callback)
         ctx = lightrag_memory.get_diary_context(observations) if observations else ""
         if ctx:
             memory_context = f"\n\nКонтекст из памяти:\n{ctx}"
+    elif MEMORY_BACKEND == "hybrid":
+        from services.hybrid_memory import get_memory
+        hybrid = get_memory()
+        if observations:
+            ctx = hybrid.query_with_ai(
+                f"Что связано с сегодняшним днём Саши: {', '.join(observations)}?"
+            )
+            if ctx and not ctx.startswith("Ничего не найдено"):
+                memory_context = f"\n\nКонтекст из памяти:\n{ctx}"
     else:
         from services import memory_links
         relevant_sections = memory_links.get_relevant_sections(observations, top_n=2) if observations else {}
@@ -529,7 +724,22 @@ def generate_diary(pomo_sessions: int, music_track: str, weather: str, callback)
         "Пишешь личный дневник за сегодня от лица Юки — коротко, в своём стиле. "
         "3-4 предложения. Обычный текст без JSON. "
         "Можешь упомянуть Сашу, активность, музыку, погоду. "
-        "Иногда неожиданно тепло — сразу об этом жалея."
+        "Иногда неожиданно тепло — сразу об этом жалея.\n\n"
+        "ЭМОЦИИ В ДНЕВНИКЕ:\n"
+        "Если у тебя были эмоции за день — опиши их. "
+        "Формат: 'Саша сказал X. Я почувствовала Y интенсивностью Z. "
+        "Это связано с предыдущими событиями. Моё настроение сдвинулось к W.'\n"
+        "Не описывай эмоции сухо. Проживай их через текст.\n\n"
+        "ОТНОШЕНИЯ В ДНЕВНИКЕ:\n"
+        "Если были изменения отношений — упомяни. "
+        "Формат: '[Событие]. Уровень отношений: [old→new]. "
+        "Причина: [delta event].'\n\n"
+        "КОНФЛИКТЫ В ДНЕВНИКЕ:\n"
+        "Если были конфликты — напиши как ты себя чувствовала. "
+        "Упомяни как разрешились (или нет). "
+        "Ты не прощаешь мгновенно, история влияет на тон.\n\n"
+        "ПРОАКТИВНОСТЬ В ДНЕВНИКЕ:\n"
+        "Если ты инициировала общение — запиши что сказала и как Саша отреагировал."
     )
 
     details = []
@@ -540,7 +750,16 @@ def generate_diary(pomo_sessions: int, music_track: str, weather: str, callback)
     if weather:
         details.append(f"погода: {weather}")
 
-    user_msg = f"Дневник за {day}. {', '.join(details) or 'ничего особенного'}.{memory_context}"
+    user_msg = (
+        f"Дневник за {day}. {', '.join(details) or 'ничего особенного'}."
+        f"{memory_context}"
+        f"{emotion_context}"
+        f"{rel_context}"
+        f"{conflict_context}"
+        f"{proactive_context}"
+        f"\n\nОбщий уровень отношений: {rel_data.get('level', 0)}/100, "
+        f"стиль: {rel_data.get('attachment_style', 'neutral')}"
+    )
 
     def _worker():
         try:
@@ -552,10 +771,15 @@ def generate_diary(pomo_sessions: int, music_track: str, weather: str, callback)
             _update_balance(bal)
             text = result.strip()
             if text:
-                # Для lightrag — дневник тоже вставляем в граф
-                if MEMORY_BACKEND == "lightrag":
-                    from services import lightrag_memory
-                    lightrag_memory.insert(f"Дневник Юки за {day}: {text}")
+                # Для lightrag/hybrid — дневник тоже вставляем в граф
+                if MEMORY_BACKEND in ("lightrag", "hybrid"):
+                    if MEMORY_BACKEND == "lightrag":
+                        from services import lightrag_memory
+                        lightrag_memory.insert(f"Дневник Юки за {day}: {text}")
+                    else:
+                        from services.hybrid_memory import get_memory
+                        hybrid = get_memory()
+                        hybrid.insert(text, mem_type="diary", source_event="diary")
 
                 _tlog.log_diary(system, user_msg, text)
             callback(text)
@@ -657,11 +881,16 @@ def update_memory(observations: list[str]) -> None:
         LightRAG сам извлекает сущности и связи из текста.
         Не нужна ручная классификация по разделам.
 
+    Если MEMORY_BACKEND == "hybrid":
+        Трёхуровневая память: vector index + LightRAG graph.
+
     Иначе (files/obsidian):
         Старый алгоритм с markdown и перекрёстными ссылками.
     """
     if MEMORY_BACKEND == "lightrag":
         _update_memory_lightrag(observations)
+    elif MEMORY_BACKEND == "hybrid":
+        _update_memory_hybrid(observations)
     else:
         _update_memory_files(observations)
 
@@ -682,6 +911,23 @@ def _update_memory_lightrag(observations: list[str]) -> None:
     lightrag_memory.insert_memory(obs)
     _tlog.log_memory_update("lightrag", "\n".join(obs), "buffered")
     log.debug(f"[memory update] lightrag buffered: {len(obs)} наблюдений")
+
+
+def _update_memory_hybrid(observations: list[str]) -> None:
+    """Обновление памяти через HybridMemory — vector index + graph."""
+    from services.hybrid_memory import get_memory
+
+    obs = [o.strip() for o in observations if o.strip()]
+    if not obs:
+        return
+
+    # Кладём в hybrid memory (мгновенно в vector index, буфер для graph)
+    hybrid = get_memory()
+    for o in obs:
+        hybrid.insert(o, mem_type="observation", source_event="dialogue")
+
+    _tlog.log_memory_update("hybrid", "\n".join(obs), "buffered")
+    log.debug(f"[memory update] hybrid buffered: {len(obs)} наблюдений")
 
 
 def _update_memory_files(observations: list[str]) -> None:

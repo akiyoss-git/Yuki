@@ -31,6 +31,7 @@ _BIRTHDAYS     = VAULT / ".birthdays.json"
 _POMO_STATS    = VAULT / ".pomo_stats.json"
 _MOOD_FILE     = VAULT / ".mood.json"
 _RELATIONSHIP  = VAULT / ".relationship.json"
+_EMOTIONS      = VAULT / ".emotions.json"  # Kuni-style emotion history
 
 # Новые пути для структурированной памяти
 _MOC_FILE      = VAULT / "00 MOC.md"
@@ -453,7 +454,15 @@ def load_relationship() -> dict:
             return json.loads(_RELATIONSHIP.read_text(encoding="utf-8"))
     except Exception:
         pass
-    return {"level": 0, "total_messages": 0, "last_message_ts": 0.0}
+    return {
+        "level": 0,
+        "total_messages": 0,
+        "last_message_ts": 0.0,
+        "history": [],
+        "trust_facts": {},
+        "attachment_style": "neutral",
+        "conflicts": [],
+    }
 
 
 def save_relationship(data: dict) -> None:
@@ -481,3 +490,384 @@ def record_play_tick(title: str) -> bool:
     except Exception as e:
         log.debug(f"[obsidian] ошибка play: {e}")
     return False
+
+
+# ---------------------------------------------------------------------------
+# Emotion history (Kuni-style)
+# ---------------------------------------------------------------------------
+
+def _load_emotions() -> dict:
+    """Загружает данные об эмоциях. Дефолт: baseline=neutral."""
+    try:
+        if _EMOTIONS.exists():
+            return json.loads(_EMOTIONS.read_text(encoding="utf-8"))
+    except Exception:
+        pass
+    return {
+        "history": [],
+        "baseline": "neutral",
+        "mood_streak": [],
+        "last_consolidated": "",
+    }
+
+
+def _save_emotions(data: dict) -> None:
+    """Сохраняет данные об эмоциях."""
+    try:
+        _EMOTIONS.write_text(
+            json.dumps(data, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    except Exception as e:
+        log.debug(f"[obsidian] ошибка сохранения emotions: {e}")
+
+
+def save_emotion(
+    emotion: str,
+    trigger: str,
+    intensity: float = 0.5,
+    decay_minutes: int = 120,
+    related_entries: list[str] = None,
+) -> None:
+    """
+    Сохраняет эмоцию с метаданными (Kuni-style).
+
+    Args:
+        emotion: Название эмоции (из VALID_EMOTIONS)
+        trigger: Что вызвало эмоцию
+        intensity: Интенсивность 0.0-1.0
+        decay_minutes: Время затухания в минутах
+        related_entries: Связанные записи памяти
+    """
+    try:
+        data = _load_emotions()
+        
+        entry = {
+            "timestamp": datetime.now().isoformat(),
+            "emotion": emotion,
+            "trigger": trigger,
+            "intensity": round(intensity, 2),
+            "decay_minutes": decay_minutes,
+        }
+        if related_entries:
+            entry["related_entries"] = related_entries
+
+        data["history"].append(entry)
+
+        # Ограничиваем историю (последние 200 записей)
+        if len(data["history"]) > 200:
+            data["history"] = data["history"][-200:]
+
+        # Обновляем mood_streak (последние 5 эмоций)
+        data["mood_streak"].append(emotion)
+        if len(data["mood_streak"]) > 5:
+            data["mood_streak"] = data["mood_streak"][-5:]
+
+        # Обновляем baseline на основе streak
+        if len(data["mood_streak"]) >= 3:
+            positive = {"happy", "pleased", "laughing", "smug"}
+            negative = {"angry", "annoyed"}
+            streak_set = set(data["mood_streak"][-3:])
+            
+            if streak_set.issubset(positive):
+                data["baseline"] = "happy"
+            elif streak_set.issubset(negative):
+                data["baseline"] = "annoyed"
+            else:
+                data["baseline"] = "neutral"
+
+        _save_emotions(data)
+        log.debug(
+            f"[obsidian] emotion: {emotion} (intensity={intensity:.2f}, trigger={trigger[:40]})"
+        )
+    except Exception as e:
+        log.debug(f"[obsidian] ошибка save_emotion: {e}")
+
+
+def load_emotion_history(hours: int = 24) -> list[dict]:
+    """
+    Загружает историю эмоций за последние N часов.
+
+    Returns:
+        Список записей эмоций с timestamp, emotion, intensity, trigger
+    """
+    try:
+        from datetime import timedelta, timezone
+
+        data = _load_emotions()
+        cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
+
+        recent = []
+        for entry in data.get("history", []):
+            ts_str = entry.get("timestamp", "")
+            try:
+                ts = datetime.fromisoformat(ts_str)
+                # Если timestamp без timezone, считаем что это local time
+                if ts.tzinfo is None:
+                    ts = ts.replace(tzinfo=timezone.utc)
+                if ts >= cutoff:
+                    recent.append(entry)
+            except (ValueError, TypeError):
+                # Невалидный timestamp — пропускаем
+                continue
+
+        return recent
+    except Exception as e:
+        log.debug(f"[obsidian] ошибка load_emotion_history: {e}")
+        return []
+
+
+def get_current_baseline() -> str:
+    """Возвращает текущий baseline настроения."""
+    try:
+        data = _load_emotions()
+        return data.get("baseline", "neutral")
+    except Exception:
+        return "neutral"
+
+
+def get_emotion_summary(hours: int = 12) -> str:
+    """
+    Возвращает краткую сводку эмоций для промпта.
+    Формат: "baseline=X, последние эмоции: happy(0.7), pleased(0.5)"
+    """
+    try:
+        data = _load_emotions()
+        baseline = data.get("baseline", "neutral")
+        history = data.get("history", [])[-10:]  # последние 10
+
+        if not history:
+            return f"baseline={baseline}, эмоций не было"
+
+        last_emotions = []
+        for entry in history[-5:]:
+            emotion = entry.get("emotion", "neutral")
+            intensity = entry.get("intensity", 0.0)
+            last_emotions.append(f"{emotion}({intensity:.1f})")
+
+        return f"baseline={baseline}, последние: {', '.join(last_emotions)}"
+    except Exception as e:
+        log.debug(f"[obsidian] ошибка get_emotion_summary: {e}")
+        return "baseline=neutral"
+
+
+# ---------------------------------------------------------------------------
+# Relationship system (Kuni-style confidence + history)
+# ---------------------------------------------------------------------------
+
+def update_relationship_kuni(
+    event: str,
+    delta: int,
+    emotion_at_time: str = "neutral",
+) -> dict:
+    """
+    Обновляет отношения с историей и контекстом (Kuni-style).
+
+    Args:
+        event: Описание события ("Саша поделился радостью")
+        delta: Изменение уровня (-3..+3)
+        emotion_at_time: Эмоция в момент события
+
+    Returns:
+        Обновлённые данные отношений
+    """
+    try:
+        data = load_relationship()
+        old_level = data["level"]
+        
+        # Обновляем уровень
+        new_level = max(0, min(100, old_level + delta))
+        data["level"] = new_level
+
+        # Добавляем запись в историю
+        history_entry = {
+            "timestamp": datetime.now().isoformat(),
+            "event": event,
+            "delta": delta,
+            "new_level": new_level,
+            "emotion_at_time": emotion_at_time,
+        }
+        data["history"].append(history_entry)
+
+        # Ограничиваем историю (последние 100 записей)
+        if len(data["history"]) > 100:
+            data["history"] = data["history"][-100:]
+
+        # Обновляем attachment_style на основе уровня
+        if new_level >= 80:
+            data["attachment_style"] = "warm_trust"
+        elif new_level >= 60:
+            data["attachment_style"] = "cautious_warmth"
+        elif new_level >= 40:
+            data["attachment_style"] = "familiar"
+        elif new_level >= 20:
+            data["attachment_style"] = "distant"
+        else:
+            data["attachment_style"] = "cold_formal"
+
+        # Обновляем timestamp
+        import time as _t
+        data["last_message_ts"] = _t.time()
+        data["total_messages"] = data.get("total_messages", 0) + 1
+
+        save_relationship(data)
+        log.debug(
+            f"[obsidian] relationship: {event[:40]} ({delta:+d}), "
+            f"level {old_level} → {new_level}"
+        )
+        return data
+    except Exception as e:
+        log.debug(f"[obsidian] ошибка update_relationship_kuni: {e}")
+        return load_relationship()
+
+
+def save_trust_fact(
+    fact: str,
+    confidence: float = 0.5,
+    source: str = "dialogue",
+) -> None:
+    """
+    Сохраняет факт с уровнем доверия (Kuni-style).
+
+    Args:
+        fact: Факт о Саше ("Саша любит кофе")
+        confidence: Доверие 0.0-1.0
+        source: Источник ("dialogue", "observation", "confirmed")
+    """
+    try:
+        data = load_relationship()
+        if "trust_facts" not in data:
+            data["trust_facts"] = {}
+
+        import time as _t
+        now_iso = datetime.now().isoformat()
+
+        if fact in data["trust_facts"]:
+            # Обновляем существующий факт
+            existing = data["trust_facts"][fact]
+            old_conf = existing.get("confidence", 0.5)
+            # Усредняем с новым confidence
+            existing["confidence"] = round((old_conf + confidence) / 2, 2)
+            existing["last_verified"] = now_iso
+            existing["verification_count"] = existing.get("verification_count", 0) + 1
+        else:
+            # Новый факт
+            data["trust_facts"][fact] = {
+                "confidence": round(confidence, 2),
+                "first_seen": now_iso,
+                "last_verified": now_iso,
+                "verification_count": 1,
+                "source": source,
+            }
+
+        save_relationship(data)
+        log.debug(f"[obsidian] trust_fact: {fact[:50]} (conf={confidence:.2f})")
+    except Exception as e:
+        log.debug(f"[obsidian] ошибка save_trust_fact: {e}")
+
+
+def log_conflict(
+    topic: str,
+    impact: int,
+    resolution: str = "",
+) -> None:
+    """
+    Записывает конфликт в историю отношений.
+
+    Args:
+        topic: Тема конфликта
+        impact: Влияние на уровень отношений (отрицательное)
+        resolution: Как разрешился (пусто если не разрешён)
+    """
+    try:
+        data = load_relationship()
+        if "conflicts" not in data:
+            data["conflicts"] = []
+
+        conflict_entry = {
+            "date": datetime.now().isoformat(),
+            "topic": topic,
+            "impact": impact,
+            "resolution": resolution,
+        }
+        data["conflicts"].append(conflict_entry)
+
+        # Ограничиваем историю конфликтов (последние 20)
+        if len(data["conflicts"]) > 20:
+            data["conflicts"] = data["conflicts"][-20:]
+
+        # Применяем impact к уровню
+        old_level = data["level"]
+        data["level"] = max(0, min(100, old_level + impact))
+
+        save_relationship(data)
+        log.debug(
+            f"[obsidian] conflict: {topic[:40]} (impact={impact}, "
+            f"level {old_level} → {data['level']})"
+        )
+    except Exception as e:
+        log.debug(f"[obsidian] ошибка log_conflict: {e}")
+
+
+def get_trust_facts(top_n: int = 10) -> list[dict]:
+    """
+    Возвращает факты с высоким доверием.
+
+    Returns:
+        Список фактов отсортированный по confidence (desc)
+    """
+    try:
+        data = load_relationship()
+        facts = data.get("trust_facts", {})
+        
+        result = []
+        for fact, meta in facts.items():
+            result.append({
+                "fact": fact,
+                "confidence": meta.get("confidence", 0.0),
+                "last_verified": meta.get("last_verified", ""),
+                "verification_count": meta.get("verification_count", 0),
+            })
+
+        # Сортируем по confidence (desc)
+        result.sort(key=lambda x: x["confidence"], reverse=True)
+        return result[:top_n]
+    except Exception as e:
+        log.debug(f"[obsidian] ошибка get_trust_facts: {e}")
+        return []
+
+
+def get_relationship_summary() -> str:
+    """
+    Возвращает краткую сводку отношений для промпта.
+    """
+    try:
+        data = load_relationship()
+        level = data.get("level", 0)
+        attachment = data.get("attachment_style", "neutral")
+        history = data.get("history", [])[-5:]
+        conflicts = data.get("conflicts", [])[-3:]
+
+        lines = [f"Уровень: {level}/100, Стиль: {attachment}"]
+
+        if history:
+            lines.append("Последние события:")
+            for entry in history[-3:]:
+                ts = entry.get("timestamp", "")[:16]
+                event = entry.get("event", "")[:50]
+                delta = entry.get("delta", 0)
+                lines.append(f"  - {ts}: {event} ({delta:+d})")
+
+        if conflicts:
+            lines.append("Недавние конфликты:")
+            for c in conflicts[-2:]:
+                topic = c.get("topic", "")[:50]
+                impact = c.get("impact", 0)
+                resolved = "разрешён" if c.get("resolution") else "не разрешён"
+                lines.append(f"  - {topic} ({impact}, {resolved})")
+
+        return "\n".join(lines)
+    except Exception as e:
+        log.debug(f"[obsidian] ошибка get_relationship_summary: {e}")
+        return "Уровень: 0/100, Стиль: neutral"
+

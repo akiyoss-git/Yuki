@@ -36,11 +36,12 @@ MODS_DEST = DIST_ROOT / "mods"
 VENV_SITE = ROOT / "venv" / "Lib" / "site-packages"
 
 # Пакеты приложения (не лаунчеры)
-APP_PACKAGES = ["core", "services", "mixins", "ui"]
+APP_PACKAGES = ["core", "services", "mixins", "ui", "server", "client"]
 APP_MODULES  = [
-    "app.py",
     "config.py",
-    "mascot.py",
+    "backend.py",
+    "frontend.py",
+    "app_combined.py",
     "configurer.py",
     "mod_manager_app.py",
 ]

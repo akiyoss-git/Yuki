@@ -11,6 +11,40 @@
 
 ## ✅ Реализовано
 
+### Backend/Frontend Split + Audio Streaming (12–13.04.2026)
+
+**Статус:** ✅ Полностью реализовано
+
+**Что сделано:**
+- `server/` — FastAPI + WebSocket сервер, `BackendScheduler` (asyncio), `BackendApp` без Tkinter
+- `client/` — `WSClient` с авто-реконнектом + `on_binary`, `FrontendApp` с `_AudioPlayer` (PTT + воспроизведение)
+- `backend.py`, `frontend.py`, `app_combined.py` — три режима запуска
+- Мод-система (YMP, HookRegistry, ModAPI) работает без изменений в обоих режимах
+- WS-протокол: 17 типов JSON Backend→Frontend, 13 Frontend→Backend + binary frames (float32 PCM аудио)
+
+**Разделение ответственности:**
+- Backend = мозг: LLM, STT (Gemini API), TTS (генерация), память, Telegram, мод-система
+- Frontend = тело: рендеринг, Ctrl+Space PTT, `sd.OutputStream` (воспроизведение), ctypes (активное окно)
+
+**Ключевые решения:**
+- `self.root = SchedulerProxy(BackendScheduler())` — все `root.after()` в 12 миксинах работают через asyncio без изменений
+- TTS стримится как binary frames (float32 PCM) → `_AudioPlayer.push()` → `sd.OutputStream` callback
+- `speak_start/end` handshake — `on_done` срабатывает только когда frontend подтвердил воспроизведение
+- `EARS_HEADLESS` — в `backend.py` PTT не запускается (mic на frontend)
+- `_frontend_context` кэш — window context от ctypes приходит с frontend каждые 10с
+
+**Режимы запуска:**
+- `python backend.py --port 7532` + `python frontend.py ws://host:7532/ws` — раздельно
+- `python app_combined.py` — оба процесса в одном
+
+**Монолит удалён:** `mascot.py` и `app.py` удалены — единственная архитектура теперь backend/frontend.
+
+**Подготовка к Android:** Любой клиент, реализующий WS-протокол, станет полноценным фронтендом (JSON + AudioTrack для binary frames).
+
+Документация: [BACKEND_FRONTEND.md](BACKEND_FRONTEND.md)
+
+---
+
 ### Система памяти с перекрёстными ссылками (27.03.2026)
 
 **Статус:** ✅ Полностью реализовано

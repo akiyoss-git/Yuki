@@ -1,7 +1,7 @@
 """
 Yuki Mod Protocol (YMP) — Интеграция с приложением.
 
-Миксин для MascotApp который предоставляет:
+Миксин для BackendApp который предоставляет:
 - Регистрацию кастомных хуков
 - Подключение источников
 - Вызов хуков из кода приложения
@@ -19,10 +19,10 @@ from services.ymp_registry import YMPRegistry, get_global_registry
 
 class YMPIntegrationMixin:
     """
-    Миксин для интеграции YMP с MascotApp.
-    
+    Миксин для интеграции YMP с BackendApp.
+
     Использование:
-        class MascotApp(..., YMPIntegrationMixin):
+        class BackendApp(..., YMPIntegrationMixin):
             ...
         
         # В коде:

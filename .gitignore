@@ -35,6 +35,11 @@ mods/.yandex_smart_home.json
 mods/.ysh_cache.json
 mods/.enabled.json
 mods/.mod_log.json
+mods/*.jsonl
+mods/*.active_voice.json
+
+# Генерируемые HTML-файлы
+*.html
 
 # Тренировочные данные (личные)
 training_data/

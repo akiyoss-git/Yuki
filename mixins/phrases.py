@@ -36,6 +36,15 @@ class PhrasesMixin:
             # Хуки модов — если любой вернул True, Юки молчит в этот цикл
             if any(self._hook_registry.fire("periodic")):
                 return
+            
+            # Проактивное поведение
+            proactive_result = self._check_proactive()
+            if proactive_result:
+                log.debug(f"[auto phrase] proactive: {proactive_result.context}")
+                self._show_proactive_phrase(proactive_result)
+                self._schedule_phrase()
+                return
+            
             # Диалог -- Юки иногда сама начинает разговор (только если не идёт помодоро)
             if (not self._pomo_running
                     and not self._dialogue_active
@@ -130,6 +139,9 @@ class PhrasesMixin:
         if emotion in self._SQUINT_EMOTIONS:
             self.root.after(350, lambda: self._do_blink(self._SQUINT_MS))
 
+        # Save emotion to obsidian + hybrid memory (Kuni-style)
+        self._save_emotion_tracking(text, emotion)
+
         def _on_tts_start():
             self.bubble.show(text)
 
@@ -160,6 +172,38 @@ class PhrasesMixin:
         shy = "shy" if emotion in SHY_EMOTIONS else "not shy"
         self._set_emotion(emotion, shy)
 
+    def _save_emotion_tracking(self, text: str, emotion: str, intensity: float = 0.5) -> None:
+        """
+        Сохраняет эмоцию в obsidian + hybrid memory (Kuni-style).
+        Вызывается при каждой показанной фразе.
+        """
+        try:
+            # 1. Сохраняем в obsidian (файл .emotions.json)
+            from services import obsidian
+            obsidian.save_emotion(
+                emotion=emotion,
+                trigger=text[:100],  # обрезаем длинный текст
+                intensity=intensity,
+                decay_minutes=120,
+            )
+
+            # 2. Сохраняем в hybrid memory (vector index)
+            try:
+                from config import MEMORY_BACKEND
+                if MEMORY_BACKEND == "hybrid":
+                    from services.hybrid_memory import get_memory
+                    hybrid = get_memory()
+                    hybrid.insert_emotion(
+                        emotion=emotion,
+                        trigger=text[:100],
+                        intensity=intensity,
+                    )
+            except Exception as e:
+                log.debug(f"[phrases] hybrid emotion save error: {e}")
+        except Exception as e:
+            log.debug(f"[phrases] emotion tracking error: {e}")
+
+
     def _startup_greeting(self) -> None:
         self._llm_busy = True
 
@@ -173,3 +217,74 @@ class PhrasesMixin:
             morning_service.send_if_morning()
 
         generate_phrase("startup", _cb)
+
+    # -- proactive behavior ----------------------------------------------------
+
+    def _check_proactive(self):
+        """
+        Проверяет триггеры проактивного поведения.
+        Возвращает ProactiveResult или None.
+        """
+        try:
+            from services import proactive
+            from services import obsidian
+
+            # Собираем контекст
+            away_minutes = 0
+            if hasattr(self, '_last_seen_ts') and self._last_seen_ts:
+                import time as _t
+                away_minutes = int((_t.time() - self._last_seen_ts) / 60)
+
+            pomo_sessions = obsidian.load_pomo_today() if hasattr(obsidian, 'load_pomo_today') else 0
+            music_playing = bool(getattr(self, '_current_track', None))
+            window_title = getattr(self, '_last_window_title', "")
+
+            result = proactive.check_proactive(
+                away_minutes=away_minutes,
+                pomo_sessions=pomo_sessions,
+                music_playing=music_playing,
+                window_title=window_title,
+            )
+            return result
+        except Exception as e:
+            from core import log
+            log.debug(f"[proactive] check error: {e}")
+            return None
+
+    def _show_proactive_phrase(self, result) -> None:
+        """
+        Показывает проактивную фразу.
+        """
+        if self._llm_busy:
+            return
+
+        self._llm_busy = True
+
+        def _cb(text, emotion, *_):
+            self._llm_busy = False
+            if text:
+                em = emotion or "neutral"
+                shy = "shy" if em in SHY_EMOTIONS else "not shy"
+                self.root.after(0, lambda: self._show_phrase(text, em, shy))
+                # Сохраняем proactive действие
+                try:
+                    from services import obsidian
+                    obsidian.save_emotion(
+                        emotion=em,
+                        trigger=f"proactive: {result.context}",
+                        intensity=0.5,
+                    )
+                except Exception:
+                    pass
+            else:
+                # LLM не вернул фразу — молчим
+                pass
+
+        from services.llm import generate_phrase
+        generate_phrase(
+            context="idle",
+            callback=_cb,
+            proactive=True,
+            proactive_prompt=result.prompt,
+        )
+

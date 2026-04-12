@@ -49,8 +49,8 @@ class BlinkStretchMixin:
     _STRETCH_INTERVAL_MAX = 15 * 60_000
     _STRETCH_HOLD_MS      = 2_800
 
-    _FADE_FRAMES = 7    # кадров перехода
-    _FADE_MS     = 18   # мс между кадрами (~126 мс итого)
+    _FADE_FRAMES = 12   # кадров перехода (было 7, теперь плавнее)
+    _FADE_MS     = 25   # мс между кадрами (~300 мс итого, было ~126 мс)
 
     def _apply_sprite(self, hands: tuple[str, ...]) -> None:
         photo = sprites.compose_sprite(self._current_emotion, self._current_shy, hands)
@@ -90,7 +90,10 @@ class BlinkStretchMixin:
         self._fade_step(old_rgba, new_rgba, 1)
 
     def _fade_step(self, old_rgba, new_rgba, frame: int) -> None:
-        alpha  = frame / self._FADE_FRAMES
+        # Easing: smoothstep для более плавного перехода
+        t = frame / self._FADE_FRAMES
+        alpha = t * t * (3 - 2 * t)  # smoothstep
+
         photo  = sprites.blend_to_photo(old_rgba, new_rgba, alpha, self._current_shy)
         self.canvas.itemconfigure(self._sprite_item, image=photo)
         self._current_photo = photo

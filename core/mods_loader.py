@@ -63,6 +63,48 @@ from core.ymp_protocol import (
 )
 from services.ymp_registry import get_global_registry
 
+# ---------------------------------------------------------------------------
+# FakeMenu — прокси для right_click_menu в headless/backend режиме
+# ---------------------------------------------------------------------------
+
+
+class FakeMenu:
+    """
+    Drop-in замена tkinter.Menu для модов в headless-режиме.
+
+    Моды вызывают menu.add_command(label=..., command=...) как обычно.
+    FakeMenu сохраняет items и callbacks, которые потом рассылаются
+    фронтенду через WebSocket как menu_items.
+
+    Не требует изменений в существующих модах.
+    """
+
+    def __init__(self) -> None:
+        self._items: list[dict] = []
+        self._callbacks: dict[str, Any] = {}
+        self._counter = 0
+
+    def add_command(self, label: str = "", command: Any = None, **kwargs) -> None:
+        action_id = f"mod_menu_{self._counter}"
+        self._counter += 1
+        self._items.append({"label": label, "action_id": action_id})
+        if command is not None:
+            self._callbacks[action_id] = command
+
+    def add_separator(self) -> None:
+        self._items.append({"type": "separator"})
+
+    def add_cascade(self, label: str = "", **kwargs) -> None:
+        # Для простоты подменю игнорируем — добавляем как disabled пункт
+        self._items.append({"label": f"▶ {label}", "action_id": None})
+
+    def get_items(self) -> list[dict]:
+        return list(self._items)
+
+    def get_callbacks(self) -> dict[str, Any]:
+        return dict(self._callbacks)
+
+
 _VALID_HOOKS = frozenset(
     {
         "startup",  # ()
@@ -171,29 +213,29 @@ class ModAPI:
     def show_phrase(self, text: str, emotion: str = "neutral") -> None:
         """Show a speech bubble. Safe to call from any thread."""
         app = self._app
-        app.root.after(0, lambda: app._show_phrase(text, emotion))
+        app._sched.after(0, lambda: app._show_phrase(text, emotion))
 
     def set_emotion(self, emotion: str, shy: str = "not shy") -> None:
         """Set sprite emotion. Safe to call from any thread."""
         app = self._app
-        app.root.after(0, lambda: app._set_emotion(emotion, shy))
+        app._sched.after(0, lambda: app._set_emotion(emotion, shy))
 
     # -- Telegram --------------------------------------------------------------
 
     def send_message(self, text: str) -> None:
         """Отправить голосовое/внешнее сообщение в диалог Юки. Thread-safe."""
         app = self._app
-        app.root.after(0, lambda: app._receive_voice_message(text))
+        app._sched.after(0, lambda: app._receive_voice_message(text))
 
     def set_recording(self, active: bool) -> None:
         """Показать/скрыть иконку микрофона. Thread-safe."""
         app = self._app
-        app.root.after(0, lambda: app._set_recording(active))
+        app._sched.after(0, lambda: app._set_recording(active))
 
     def go_sleep(self) -> None:
         """Перевести Юки в режим сна (как 'отошёл → спать'). Thread-safe."""
         app = self._app
-        app.root.after(0, lambda: app._set_away("away_sleep"))
+        app._sched.after(0, lambda: app._set_away("away_sleep"))
 
     def send_tg(self, text: str, emotion: str = "neutral") -> None:
         """Send message to user's Telegram. Thread-safe."""
@@ -225,12 +267,25 @@ class ModAPI:
                 api.register_touch_zone(0, 70, on_ear)
         """
         self._app._mod_touch_zones.append((y_start, y_end, on_tick))
+        # Оповещаем фронтенд об обновлении зон через WS
+        try:
+            from server.app import broadcast
+            zones = self._app._mod_touch_zones
+            broadcast({
+                "type": "touch_zones",
+                "zones": [
+                    {"id": i, "y_start": ys, "y_end": ye}
+                    for i, (ys, ye, _) in enumerate(zones)
+                ],
+            })
+        except Exception:
+            pass
 
     # -- Scheduling ------------------------------------------------------------
 
     def schedule(self, delay_ms: int, fn: Callable) -> None:
-        """Run fn on the tkinter thread after delay_ms ms."""
-        self._app.root.after(delay_ms, fn)
+        """Run fn after delay_ms ms. Works in both Tkinter and headless mode."""
+        self._app._sched.after(delay_ms, fn)
 
     # -- Read-only state -------------------------------------------------------
 
@@ -262,12 +317,19 @@ class ModAPI:
 
     @property
     def root(self):
-        """tkinter root — for advanced use."""
+        """
+        Планировщик-прокси совместимый с tkinter root.
+        В Tkinter-режиме — настоящий root.
+        В headless-режиме — объект с методом .after(ms, fn).
+        """
         return self._app.root
 
     @property
     def canvas(self):
-        """tkinter canvas — for advanced use."""
+        """
+        В Tkinter-режиме — настоящий canvas.
+        В headless-режиме — CanvasProxy (no-op с логированием).
+        """
         return self._app.canvas
 
     # -- YMP (Yuki Mod Protocol) -----------------------------------------------
