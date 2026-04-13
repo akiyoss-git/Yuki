@@ -27,6 +27,58 @@ _PREBUFFER_SEC = 0.8  # увеличено с 0.4 для стабильност�
 
 
 # ---------------------------------------------------------------------------
+# Circuit Breaker — защита от каскадных сбоев при недоступности TTS
+# ---------------------------------------------------------------------------
+
+class _TTSCircuitBreaker:
+    """After *threshold* consecutive failures, opens for *recovery_sec* seconds.
+
+    While open, callers should skip the HTTP call and fire on_done() immediately
+    so that logic (bubbles, emotion resets) never hangs.
+    """
+
+    def __init__(self, threshold: int = 3, recovery_sec: float = 30.0) -> None:
+        self._failures = 0
+        self._threshold = threshold
+        self._recovery_sec = recovery_sec
+        self._open_until: float = 0.0
+        self._lock = threading.Lock()
+
+    def is_open(self) -> bool:
+        with self._lock:
+            if self._failures < self._threshold:
+                return False
+            if time.monotonic() >= self._open_until:
+                # Recovery period elapsed — allow one probe request
+                self._failures = 0
+                return False
+            return True
+
+    def record_success(self) -> None:
+        with self._lock:
+            self._failures = 0
+            self._open_until = 0.0
+
+    def record_failure(self) -> None:
+        with self._lock:
+            self._failures += 1
+            if self._failures >= self._threshold:
+                self._open_until = time.monotonic() + self._recovery_sec
+                log.warning(
+                    f"[xtts] circuit breaker OPEN after {self._failures} failures, "
+                    f"retry in {self._recovery_sec}s"
+                )
+
+
+_cb = _TTSCircuitBreaker()
+
+
+def get_circuit_breaker() -> _TTSCircuitBreaker:
+    """Return the module-level circuit breaker instance (for tests)."""
+    return _cb
+
+
+# ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
 
@@ -166,6 +218,16 @@ def speak_stream_ws(
     Запускается в отдельном daemon thread — не блокирует event loop.
     """
     def _run():
+        # Circuit breaker — skip HTTP when TTS is known to be down
+        if _cb.is_open():
+            log.warning("[xtts] circuit breaker активен — пропускаем TTS")
+            if on_done:
+                try:
+                    on_done()
+                except Exception:
+                    pass
+            return
+
         try:
             import requests
 
@@ -176,13 +238,9 @@ def speak_stream_ws(
                 timeout=60,
             )
             if not resp.ok:
-                log.debug(f"[xtts] speak_stream_ws ошибка: {resp.status_code} {resp.text[:100]}")
-                if on_done:
-                    try:
-                        on_done()
-                    except Exception:
-                        pass
-                return
+                _cb.record_failure()
+                log.warning(f"[xtts] speak_stream_ws ошибка: {resp.status_code} {resp.text[:100]}")
+                return  # on_done fires in finally
 
             for chunk in resp.iter_content(chunk_size=8192):
                 if chunk and on_chunk:
@@ -191,8 +249,11 @@ def speak_stream_ws(
                     except Exception as e:
                         log.debug(f"[xtts] on_chunk error: {e}")
 
+            _cb.record_success()
+
         except Exception as e:
-            log.debug(f"[xtts] speak_stream_ws ошибка стрима: {e}")
+            _cb.record_failure()
+            log.warning(f"[xtts] speak_stream_ws ошибка стрима: {e}")
         finally:
             if on_done:
                 try:

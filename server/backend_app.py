@@ -152,7 +152,7 @@ class BackendApp(
 
         # Аудио-стриминг к фронтенду
         self._frontend_context: dict = {}          # кэш от context_update
-        self._pending_speak: dict[str, Any] = {}   # speak_id → on_done callback
+        self._pending_speak: dict[str, tuple] = {}   # speak_id → (on_done, timeout_job)
         self._pending_speak_lock = threading.Lock()
         self._speak_counter = 0
 
@@ -350,8 +350,16 @@ class BackendApp(
         with self._pending_speak_lock:
             self._speak_counter += 1
             speak_id = str(self._speak_counter)
-            if on_done:
-                self._pending_speak[speak_id] = on_done
+
+        if on_done:
+            timeout_job = self.root.after(
+                65_000, lambda sid=speak_id: self._on_speak_end(sid)
+            )
+            with self._pending_speak_lock:
+                self._pending_speak[speak_id] = (on_done, timeout_job)
+        else:
+            with self._pending_speak_lock:
+                self._pending_speak[speak_id] = (None, None)
 
         # speak_start — frontend показывает bubble и запускает плеер
         self._ws_broadcast({
@@ -443,9 +451,44 @@ class BackendApp(
     def _on_speak_end(self, speak_id: str) -> None:
         """Frontend закончил воспроизводить — стреляем on_done callback."""
         with self._pending_speak_lock:
-            cb = self._pending_speak.pop(speak_id, None)
+            entry = self._pending_speak.pop(speak_id, None)
+        if entry is None:
+            return
+        # Support both old format (callable) and new format (tuple)
+        if isinstance(entry, tuple):
+            cb, timeout_job = entry
+        else:
+            cb, timeout_job = entry, None
+        if timeout_job is not None:
+            try:
+                self.root.after_cancel(timeout_job)
+            except Exception:
+                pass
         if cb:
             self.root.after(0, cb)
+
+    def _flush_pending_speaks(self) -> None:
+        """Fire all pending speak callbacks immediately (called on WS disconnect)."""
+        with self._pending_speak_lock:
+            pending = dict(self._pending_speak)
+            self._pending_speak.clear()
+        for speak_id, entry in pending.items():
+            if isinstance(entry, tuple):
+                cb, timeout_job = entry
+            else:
+                cb, timeout_job = entry, None
+            if timeout_job is not None:
+                try:
+                    self.root.after_cancel(timeout_job)
+                except Exception:
+                    pass
+            if cb:
+                try:
+                    self.root.after(0, cb)
+                except Exception:
+                    pass
+        if pending:
+            log.debug(f"[backend] flushed {len(pending)} pending speaks on disconnect")
 
     def _on_audio_ptt(self, wav_b64: str, duration_sec: float) -> None:
         """Frontend прислал PTT-аудио — транскрибируем через STT и обрабатываем."""

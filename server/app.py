@@ -46,6 +46,7 @@ class WSConnectionManager:
         self._lock_init_lock = threading.Lock()            # защита от двойного init
         self._menu_callbacks: dict[str, Any] = {}         # action_id → callable
         self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._on_all_disconnected: Optional[Any] = None   # callback when last client leaves
 
     def _get_async_lock(self) -> asyncio.Lock:
         """Возвращает asyncio.Lock, создавая его лениво внутри event loop."""
@@ -67,7 +68,13 @@ class WSConnectionManager:
                 self._connections.remove(ws)
             except ValueError:
                 pass
-        log.debug(f"[ws] client disconnected, total={len(self._connections)}")
+        count = len(self._connections)
+        log.debug(f"[ws] client disconnected, total={count}")
+        if count == 0 and self._on_all_disconnected:
+            try:
+                self._on_all_disconnected()
+            except Exception as e:
+                log.debug(f"[ws] on_all_disconnected error: {e}")
 
     async def broadcast(self, msg: dict) -> None:
         """Рассылает JSON-сообщение всем подключённым клиентам (async)."""
@@ -165,6 +172,10 @@ def create_fastapi_app(manager: WSConnectionManager, app_ref: Any = None) -> "Fa
     """Создаёт FastAPI приложение с WebSocket endpoint и REST API."""
     if not _FASTAPI_AVAILABLE:
         raise RuntimeError("FastAPI не установлен")
+
+    # Wire up flush callback so pending speaks fire on frontend disconnect
+    if app_ref and hasattr(app_ref, "_flush_pending_speaks"):
+        manager._on_all_disconnected = app_ref._flush_pending_speaks
 
     fa = FastAPI(title="Yuki Backend", version="1.0")
     fa.add_middleware(
