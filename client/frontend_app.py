@@ -219,6 +219,9 @@ class FrontendApp(BlinkStretchMixin):
         self.canvas.bind("<Leave>", self._on_hover_leave)
         self.canvas.bind("<Motion>", self._on_mouse_motion)
 
+        # Восстановление из таскбара в standby = summon
+        self.root.bind("<Map>", self._on_window_restore)
+
         # Debug zones
         if DEBUG_TOUCH_ZONES:
             self._draw_debug_zones()
@@ -238,6 +241,9 @@ class FrontendApp(BlinkStretchMixin):
         self._active_hooks: set[str] = set()
         self._ptt_started = False       # PTT запускаем только один раз
         self._context_started = False   # context polling запускаем только один раз
+
+        # Presence — активный рендерер или standby
+        self._is_active_renderer = True  # до первого capabilities считаем себя активными
 
         # WS клиент
         self._animation_started = False  # защита от дублирования при реконнекте
@@ -353,6 +359,12 @@ class FrontendApp(BlinkStretchMixin):
         elif msg_type == "capabilities":
             self._apply_capabilities(msg.get("hooks", []))
 
+        elif msg_type == "dismissed":
+            self._enter_standby()
+
+        elif msg_type == "summoned":
+            self._leave_standby()
+
         elif msg_type == "pong":
             pass
 
@@ -421,6 +433,14 @@ class FrontendApp(BlinkStretchMixin):
     def _show_tk_menu(self, items: list) -> None:
         """Создаёт и показывает tk.Menu из полученного списка items."""
         menu = tk.Menu(self.root, tearoff=0)
+
+        # Пункт "Позвать Юки" — всегда виден; в standby это основное действие
+        if self._is_active_renderer:
+            menu.add_command(label="📍 Юки здесь (активна)", state="disabled")
+        else:
+            menu.add_command(label="📍 Позвать Юки сюда", command=self._send_summon)
+        menu.add_separator()
+
         for item in items:
             if item.get("type") == "separator":
                 menu.add_separator()
@@ -530,6 +550,32 @@ class FrontendApp(BlinkStretchMixin):
     def _on_ws_binary(self, data: bytes) -> None:
         """Принимаем PCM-чанк в фоновом потоке — кладём в плеер (thread-safe)."""
         self._player.push(data)
+
+    # ── Presence (summon / standby) ───────────────────────────────────────────
+
+    def _enter_standby(self) -> None:
+        """Юку позвали на другой клиент — уходим в standby: сворачиваем, глушим аудио."""
+        log.debug("[frontend] dismissed → standby")
+        self._is_active_renderer = False
+        self._player.stop()
+        self.bubble.hide()
+        self.root.iconify()  # свернуть в таскбар (не убивать процесс)
+
+    def _leave_standby(self) -> None:
+        """Мы снова активный рендерер — показываем окно и синхронизируемся."""
+        log.debug("[frontend] summoned → active")
+        self._is_active_renderer = True
+        self.root.deiconify()
+        self.root.attributes("-topmost", True)
+
+    def _send_summon(self) -> None:
+        """Отправляет summon — забрать Юки на этот клиент."""
+        self._ws.send({"type": "summon"})
+
+    def _on_window_restore(self, event: tk.Event) -> None:
+        """Пользователь развернул окно из таскбара — если в standby, зовём Юки."""
+        if not self._is_active_renderer:
+            self._send_summon()
 
     def _apply_capabilities(self, hooks: list) -> None:
         """Применяет capabilities от backend: обновляет active_hooks и запускает нужные сервисы.

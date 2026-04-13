@@ -47,6 +47,7 @@ class WSConnectionManager:
         self._menu_callbacks: dict[str, Any] = {}         # action_id → callable
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._on_all_disconnected: Optional[Any] = None   # callback when last client leaves
+        self._active_ws: Optional[Any] = None             # текущий активный рендерер
 
     def _get_async_lock(self) -> asyncio.Lock:
         """Возвращает asyncio.Lock, создавая его лениво внутри event loop."""
@@ -60,7 +61,11 @@ class WSConnectionManager:
         await ws.accept()
         async with self._get_async_lock():
             self._connections.append(ws)
-        log.debug(f"[ws] client connected, total={len(self._connections)}")
+            # Первый клиент автоматически становится активным рендерером
+            if self._active_ws is None:
+                self._active_ws = ws
+        log.debug(f"[ws] client connected, total={len(self._connections)}, "
+                  f"active={'this' if self._active_ws is ws else 'other'}")
 
     async def disconnect(self, ws: WebSocket) -> None:
         async with self._get_async_lock():
@@ -68,6 +73,11 @@ class WSConnectionManager:
                 self._connections.remove(ws)
             except ValueError:
                 pass
+            # Если отключился активный рендерер — назначаем следующего
+            if self._active_ws is ws:
+                self._active_ws = self._connections[0] if self._connections else None
+                if self._active_ws:
+                    log.debug("[ws] active renderer disconnected — promoted next client")
         count = len(self._connections)
         log.debug(f"[ws] client disconnected, total={count}")
         if count == 0 and self._on_all_disconnected:
@@ -139,6 +149,38 @@ class WSConnectionManager:
     def clear_menu_callbacks(self) -> None:
         self._menu_callbacks.clear()
 
+    async def summon(self, ws: WebSocket) -> None:
+        """Делает ws активным рендерером, отправляет dismissed всем остальным."""
+        async with self._get_async_lock():
+            previous = self._active_ws
+            self._active_ws = ws
+
+        # Уведомляем вытесненных клиентов
+        dead = []
+        async with self._get_async_lock():
+            others = [c for c in self._connections if c is not ws]
+        for other in others:
+            try:
+                await other.send_text(json.dumps({"type": "dismissed"}))
+            except Exception:
+                dead.append(other)
+
+        # Подтверждаем новому рендереру
+        try:
+            await ws.send_text(json.dumps({"type": "summoned"}))
+        except Exception:
+            pass
+
+        if dead:
+            async with self._get_async_lock():
+                for d in dead:
+                    try:
+                        self._connections.remove(d)
+                    except ValueError:
+                        pass
+
+        log.debug(f"[ws] summoned: new active renderer, dismissed {len(others)} client(s)")
+
     def fire_menu_action(self, action_id: str) -> None:
         fn = self._menu_callbacks.get(action_id)
         if fn:
@@ -209,6 +251,10 @@ def create_fastapi_app(manager: WSConnectionManager, app_ref: Any = None) -> "Fa
                     await ws.send_text(json.dumps(zones_msg, ensure_ascii=False))
                 caps_msg = _build_capabilities(app_ref)
                 await ws.send_text(json.dumps(caps_msg, ensure_ascii=False))
+                # Сообщаем клиенту его статус рендерера
+                is_active = manager._active_ws is ws
+                status_msg = {"type": "summoned" if is_active else "dismissed"}
+                await ws.send_text(json.dumps(status_msg))
 
             while True:
                 raw = await ws.receive_text()
@@ -217,7 +263,7 @@ def create_fastapi_app(manager: WSConnectionManager, app_ref: Any = None) -> "Fa
                 except json.JSONDecodeError:
                     continue
                 # Обрабатываем асинхронно — нет deadlock'а при broadcast
-                await _handle_frontend_message_async(msg, app_ref, manager)
+                await _handle_frontend_message_async(msg, app_ref, manager, ws)
         except WebSocketDisconnect:
             pass
         finally:
@@ -305,6 +351,7 @@ async def _handle_frontend_message_async(
     msg: dict,
     app: Any,
     manager: WSConnectionManager,
+    ws: Any = None,
 ) -> None:
     """Обрабатывает сообщения от frontend-клиента (async — нет deadlock при broadcast)."""
     if app is None:
@@ -313,6 +360,23 @@ async def _handle_frontend_message_async(
 
     if msg_type == "ping":
         await manager.broadcast({"type": "pong"})
+        return
+
+    if msg_type == "summon":
+        if ws is not None:
+            await manager.summon(ws)
+            # После смены рендерера синхронизируем состояние
+            if app is not None:
+                sync_msg = _build_state_sync(app)
+                try:
+                    await ws.send_text(json.dumps(sync_msg, ensure_ascii=False))
+                except Exception:
+                    pass
+                caps_msg = _build_capabilities(app)
+                try:
+                    await ws.send_text(json.dumps(caps_msg, ensure_ascii=False))
+                except Exception:
+                    pass
         return
 
     if msg_type == "touch":

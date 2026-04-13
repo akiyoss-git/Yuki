@@ -100,3 +100,18 @@ MSG_AUDIO_PTT = "audio_ptt"
 # { type: "context_update", title: str, exe: str, minutes: int }
 # Frontend шлёт каждые 10 сек
 MSG_CONTEXT_UPDATE = "context_update"
+
+# ── Presence / summon ─────────────────────────────────────────────────────────
+
+# { type: "summon" }
+# Frontend → Backend: "хочу стать активным рендерером".
+# Backend отвечает summoned этому клиенту и dismissed всем остальным.
+MSG_SUMMON = "summon"
+
+# { type: "summoned" }
+# Backend → Frontend: ты теперь активный рендерер.
+MSG_SUMMONED = "summoned"
+
+# { type: "dismissed" }
+# Backend → Frontend: тебя вытеснил другой клиент. Уйди в standby.
+MSG_DISMISSED = "dismissed"
