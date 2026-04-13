@@ -13,6 +13,16 @@ _BUILD = ASSETS_DIR / "build-a-girl"
 _cache:      dict[tuple, ImageTk.PhotoImage] = {}
 _rgba_cache: dict[tuple, Image.Image]       = {}
 
+_MAX_CACHE = 64
+
+
+def _evict(cache: dict) -> None:
+    """Удаляет половину кэша (FIFO) если превышен лимит."""
+    if len(cache) > _MAX_CACHE:
+        to_del = list(cache.keys())[: _MAX_CACHE // 2]
+        for k in to_del:
+            del cache[k]
+
 
 def cache_clear() -> None:
     _cache.clear()
@@ -104,6 +114,7 @@ def compose_sprite(
     if img is None:
         return None
     photo = _rgba_to_photo(img, shy_level)
+    _evict(_cache)
     _cache[key] = photo
     return photo
 
@@ -121,6 +132,7 @@ def compose_sprite_rgba(
     img = _compose_layers(emotion, shy_level, hands, target_size)
     if img is None:
         return None
+    _evict(_rgba_cache)
     _rgba_cache[key] = img
     return img
 

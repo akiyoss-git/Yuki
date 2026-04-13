@@ -81,6 +81,9 @@ class _AudioPlayer:
         """Принимает float32 bytes (из WS binary frame) и кладёт в очередь."""
         if not self._active:
             return
+        if len(data) % 4 != 0:
+            log.warning(f"[audio] невалидный PCM-чанк: {len(data)} байт (не кратно 4), пропускаем")
+            return
         try:
             import numpy as np
             chunk = np.frombuffer(data, dtype=np.float32)
@@ -206,10 +209,15 @@ class FrontendApp(BlinkStretchMixin):
         self._touch_tick_job: Optional[str] = None
 
         # Позиционирование окна
-        work_area = ctypes.wintypes.RECT()
-        ctypes.windll.user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(work_area), 0)
-        x = work_area.right - total_w - 10
-        y = work_area.bottom - win_h
+        try:
+            work_area = ctypes.wintypes.RECT()
+            ctypes.windll.user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(work_area), 0)
+            x = work_area.right - total_w - 10
+            y = work_area.bottom - win_h
+        except Exception:
+            log.warning("[frontend] не удалось получить рабочую область экрана, используем fallback")
+            x = self.root.winfo_screenwidth() - total_w - 10
+            y = self.root.winfo_screenheight() - win_h - 40
         self.root.geometry(f"{total_w}x{win_h}+{x}+{y}")
 
         # Привязка событий
@@ -237,6 +245,10 @@ class FrontendApp(BlinkStretchMixin):
         self._ptt_recording = False
         self._ptt_buf: list = []
 
+        # Состояния, используемые BlinkStretchMixin
+        self._away: bool = False
+        self._llm_busy: bool = False
+
         # Capability negotiation — заполняется при получении capabilities от backend
         self._active_hooks: set[str] = set()
         self._ptt_started = False       # PTT запускаем только один раз
@@ -244,6 +256,9 @@ class FrontendApp(BlinkStretchMixin):
 
         # Presence — активный рендерер или standby
         self._is_active_renderer = True  # до первого capabilities считаем себя активными
+
+        # Disconnect overlay
+        self._disconnect_overlay_id: Optional[int] = None
 
         # WS клиент
         self._animation_started = False  # защита от дублирования при реконнекте
@@ -275,6 +290,12 @@ class FrontendApp(BlinkStretchMixin):
         self.root.after(0, lambda: self._dispatch_ws(msg))
 
     def _dispatch_ws(self, msg: dict) -> None:
+        try:
+            self._dispatch_ws_inner(msg)
+        except Exception:
+            log.exception(f"[frontend] ошибка обработки сообщения type={msg.get('type')!r}")
+
+    def _dispatch_ws_inner(self, msg: dict) -> None:
         msg_type = msg.get("type")
 
         if msg_type == "show_phrase":
@@ -596,6 +617,7 @@ class FrontendApp(BlinkStretchMixin):
 
     def _on_ws_connected(self) -> None:
         log.debug("[frontend] подключён к backend")
+        self.root.after(0, self._hide_disconnect_overlay)
         # blink + stretch запускаем только один раз (не дублируем при реконнекте)
         if not self._animation_started:
             self._animation_started = True
@@ -605,8 +627,25 @@ class FrontendApp(BlinkStretchMixin):
 
     def _on_ws_disconnected(self) -> None:
         log.debug("[frontend] отключён от backend — ожидание реконнекта")
-        # Останавливаем плеер при разрыве
         self._player.stop()
+        self.root.after(0, self._show_disconnect_overlay)
+
+    def _show_disconnect_overlay(self) -> None:
+        if self._disconnect_overlay_id is not None:
+            return
+        cx = self.win_w // 2
+        cy = WIN_BUBBLE_H + SPRITE_HEIGHT // 2
+        self._disconnect_overlay_id = self.canvas.create_text(
+            cx, cy,
+            text="переподключение...",
+            fill="#aaaaaa",
+            font=("Segoe UI", 9),
+            tags="disconnect_overlay",
+        )
+
+    def _hide_disconnect_overlay(self) -> None:
+        self.canvas.delete("disconnect_overlay")
+        self._disconnect_overlay_id = None
 
     # ── PTT (push-to-talk) ────────────────────────────────────────────────────
 
