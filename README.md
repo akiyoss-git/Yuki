@@ -1,6 +1,6 @@
 # Yuki — Персональный AI-маскот
 
-**Версия:** 0.4.0  
+**Версия:** 0.5.0  
 **Платформа:** Windows 10/11  
 **Python:** 3.13
 
@@ -10,13 +10,14 @@
 
 Yuki — персональный AI-маскот на рабочем столе.
 
-- Говорит (TTS через внешний TTS-сервер, аудио стримится на frontend)
+- Говорит (TTS через внешний TTS-сервер, аудио стримится на frontend; fallback на pyttsx3)
 - Слушает (STT через Gemini API, PTT Ctrl+Space на frontend)
 - Наблюдает за активными приложениями и треком
 - Общается в Telegram
 - Помнит пользователя через LightRAG (граф-память)
 - Управляет Яндекс Умным домом
 - Поддерживает моды (горячая перезагрузка, Plug & Play)
+- Capability negotiation — frontend активирует только нужные каналы
 
 ---
 
@@ -121,11 +122,17 @@ my-personal-alt-girl/
 ├── services/
 │   ├── lightrag_memory.py  # LightRAG граф-память
 │   ├── llm.py              # Генерация фраз + работа с памятью
-│   ├── tts_client.py       # TTS клиент (speak_stream_ws)
+│   ├── tts_client.py       # TTS клиент (circuit breaker + pyttsx3 fallback)
 │   ├── stt.py              # STT через Gemini API
 │   ├── tg_bot.py           # Telegram
 │   ├── music.py            # SMTC (Яндекс Музыка и др.)
 │   └── ...
+│
+├── tests/                  # Unit-тесты (pytest)
+│   ├── test_tts_client.py  # Circuit breaker, speak_stream_ws, pyttsx3 fallback
+│   ├── test_backend_speak.py # _speak_via_ws, pending speak timeout, flush
+│   ├── test_ws_manager.py  # WSConnectionManager
+│   └── test_config_defaults.py
 │
 ├── mods/                   # Моды (горячая загрузка)
 │   ├── ears.py             # PTT / STT (headless-aware)
@@ -185,7 +192,10 @@ def setup(api):
         menu.add_command(label="Моя команда", command=my_fn)
 ```
 
-Моды работают в обоих режимах (backend + frontend, combined) без изменений.  
+Моды работают в обоих режимах (backend + frontend, combined) без изменений.
+
+При подключении фронтенда бэкенд автоматически сообщает какие события ему нужны — frontend включает только нужные каналы (`hover`, PTT, `context_update`). При hot-reload мода capabilities пересчитываются и рассылаются без реконнекта.
+
 Подробнее: [`docs/YMP_PROTOCOL.md`](docs/YMP_PROTOCOL.md)
 
 ---
@@ -201,6 +211,21 @@ def setup(api):
 | [`docs/HOTSWAP_MODULES.md`](docs/HOTSWAP_MODULES.md) | Hot Swap система |
 | [`docs/PLUGPLAY.md`](docs/PLUGPLAY.md) | Plug & Play моды |
 | [`docs/SESSION_SUMMARY.md`](docs/SESSION_SUMMARY.md) | История изменений по сессиям |
+
+---
+
+## Надёжность TTS
+
+Если TTS-сервер (порт 8080) недоступен:
+
+1. **Circuit breaker** — после 3 подряд ошибок запросы пропускаются на 30с
+2. **pyttsx3 fallback** — аудио воспроизводится локально через Windows SAPI
+3. Текстовый пузырь на frontend показывается в любом случае
+4. Логика (эмоции, следующая фраза) продолжается без задержек
+
+```bash
+pip install pyttsx3   # для fallback
+```
 
 ---
 

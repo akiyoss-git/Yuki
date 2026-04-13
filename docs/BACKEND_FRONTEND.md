@@ -1,6 +1,7 @@
 # Backend / Frontend Split — Архитектура Юки
 
-**Реализовано:** 12.04.2026 → **Расширено:** 13.04.2026 (аудио-стриминг, PTT, window context)  
+**Реализовано:** 12.04.2026 → **Расширено:** 13.04.2026  
+**Последнее обновление:** 13.04.2026 (TTS fallback, capability negotiation, тесты)  
 **Статус:** ✅ Полностью реализовано
 
 ---
@@ -181,6 +182,7 @@ FRONTEND                              BACKEND
 
 | Тип | Поля | Описание |
 |-----|------|----------|
+| `capabilities` | `hooks: [str]` | Список активных событий (обновляется при reload модов) |
 | `speak_start` | `speak_id`, `emotion`, `shy`, `text`, `sample_rate` | Начало TTS-стрима; далее binary frames |
 | `speak_end` | `speak_id` | Backend закончил отправлять PCM |
 | `speak_cancel` | — | Прервать воспроизведение |
@@ -253,6 +255,12 @@ BackendApp._speak_via_ws(text, emotion, shy, on_done)
 
 Если фронтенд не подключён — `on_done()` срабатывает через 200мс, логика не зависает.
 
+**Graceful degradation TTS:**
+- Circuit breaker: после 3 ошибок подряд — пауза 30с, запросы к серверу не делаются
+- pyttsx3 fallback: при любом сбое XTTS аудио воспроизводится локально (Windows SAPI)
+- Pending speak timeout: если frontend не подтвердил `speak_end` за 65с → `on_done()` стреляет сам
+- Flush при дисконнекте: все pending speaks сбрасываются когда последний клиент уходит
+
 ### PTT на frontend
 
 Frontend записывает mic (sounddevice), Ctrl+Space → упаковывает в WAV base64 → `audio_ptt` → Backend `stt.transcribe_file()` (Gemini API). STT-ключ остаётся на backend.
@@ -260,6 +268,27 @@ Frontend записывает mic (sounddevice), Ctrl+Space → упаковыв
 ### Window context на frontend
 
 Frontend опрашивает `ctypes.windll.user32` каждые 10с → `context_update`. Backend кэширует в `_frontend_context`, использует в `_build_workflow_context()` (fallback на локальные ctypes если фронтенд не подключён).
+
+### Capability negotiation
+
+При подключении frontend получает `capabilities` — список событий которые бэкенд хочет слать:
+
+```json
+{ "type": "capabilities", "hooks": ["click", "touch", "dialogue", "context_update", "ptt", "hover"] }
+```
+
+Frontend активирует каналы по списку:
+- `hover` — только если есть мод с `@api.on("hover")`
+- `ptt` — только если `EARS_HEADLESS = true`
+- `context_update` — polling ctypes каждые 10с
+
+При hot-reload мода или plug&play обнаружении нового файла бэкенд пересчитывает capabilities и рассылает обновление — без реконнекта.
+
+```python
+# BackendApp
+def get_frontend_capabilities(self) -> list[str]: ...
+def _broadcast_capabilities(self) -> None: ...
+```
 
 ### FakeMenu для модов через сеть
 
@@ -325,12 +354,28 @@ pip install requests
 
 ---
 
+## Тесты
+
+```bash
+pip install pytest
+pytest tests/
+```
+
+40 unit-тестов (`tests/`):
+- `test_tts_client.py` — circuit breaker, `speak_stream_ws`, pyttsx3 fallback
+- `test_backend_speak.py` — `_speak_via_ws`, `_on_speak_end`, timeout, flush
+- `test_ws_manager.py` — `WSConnectionManager`, binary broadcast, disconnect callback
+- `test_config_defaults.py` — дефолтные значения конфига
+
+---
+
 ## Android (будущее)
 
 Любой клиент, реализующий WS-протокол выше, станет полноценным фронтендом. Достаточно:
 1. Подключиться к `ws://host:7532/ws`
-2. Обрабатывать JSON (`speak_start`, `set_emotion`, ...) и binary (float32 PCM → AudioTrack)
-3. Отправлять `audio_ptt` (WAV base64), `context_update`, `touch`, ...
+2. Получить `capabilities` — список событий которые нужно слать
+3. Обрабатывать JSON (`speak_start`, `set_emotion`, ...) и binary (float32 PCM → AudioTrack)
+4. Отправлять только те события что есть в `capabilities`
 
 ---
 

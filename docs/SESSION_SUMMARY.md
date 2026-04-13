@@ -2,6 +2,44 @@
 
 ---
 
+# Сессия: 13.04.2026 — Тесты, TTS fallback, Capability negotiation
+
+## Контекст
+
+Три независимых улучшения после рефакторинга backend/frontend split.
+
+## TTS graceful degradation
+
+| Компонент | Что добавлено |
+|-----------|---------------|
+| `services/tts_client.py` | `_TTSCircuitBreaker` — после 3 ошибок подряд пауза 30с |
+| `services/tts_client.py` | `_speak_pyttsx3()` — fallback на Windows SAPI при недоступности XTTS |
+| `server/backend_app.py` | Pending speak timeout (65с) — `on_done` стреляет если frontend завис |
+| `server/backend_app.py` | `_flush_pending_speaks()` — сброс всех pending при дисконнекте |
+| `server/app.py` | `WSConnectionManager._on_all_disconnected` callback |
+
+## Capability negotiation
+
+Backend при подключении шлёт `capabilities` — список событий которые нужно слать.
+Frontend активирует каналы только по этому списку.
+
+| Компонент | Что добавлено |
+|-----------|---------------|
+| `server/backend_app.py` | `get_frontend_capabilities()`, `_broadcast_capabilities()` |
+| `server/app.py` | `_build_capabilities()`, отправка при connect + после reload |
+| `client/frontend_app.py` | `_active_hooks`, `_apply_capabilities()`, guard hover/ptt/context |
+| `services/plugplay.py` | `_broadcast_capabilities()` после plug&play reload и изменения мода |
+
+## Unit-тесты
+
+40 тестов в `tests/`:
+- `test_tts_client.py` — circuit breaker + speak_stream_ws + pyttsx3 fallback
+- `test_backend_speak.py` — pending speak lifecycle
+- `test_ws_manager.py` — WSConnectionManager
+- `test_config_defaults.py` — конфиг дефолты
+
+---
+
 # Сессия: 13.04.2026 — Удаление монолита
 
 ## Контекст
