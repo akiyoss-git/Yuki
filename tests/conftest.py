@@ -35,6 +35,11 @@ _config_mod.SHY_EMOTIONS = []
 _config_mod.VERY_SHY_CHANCE = 0.0
 _config_mod.WEATHER_CITY = ""
 _config_mod.EARS_HEADLESS = False
+# intent_classifier / context_classifier fields
+_config_mod.API_KEY = "dummy"
+_config_mod.BASE_URL = "http://localhost:11434/v1/"
+_config_mod.CLASSIFIER_MODEL = "qwen3:8b"
+_config_mod.CLASSIFIER_MAX_TOKENS = 60
 sys.modules["config"] = _config_mod
 
 # ---------------------------------------------------------------------------
@@ -49,10 +54,14 @@ _log_mod.warning = MagicMock(side_effect=lambda msg: _test_logger.warning(msg))
 _log_mod.error = MagicMock(side_effect=lambda msg: _test_logger.error(msg))
 sys.modules["core.log"] = _log_mod
 
-# core package itself
+# core package itself — must have __path__ so submodules (core.intent_classifier etc.) can be imported
 if "core" not in sys.modules:
     _core_mod = types.ModuleType("core")
+    _core_mod.__path__ = [str(PROJECT_ROOT / "core")]
+    _core_mod.__package__ = "core"
     _core_mod.log = _log_mod
     sys.modules["core"] = _core_mod
 else:
     sys.modules["core"].log = _log_mod
+    if not hasattr(sys.modules["core"], "__path__"):
+        sys.modules["core"].__path__ = [str(PROJECT_ROOT / "core")]

@@ -502,11 +502,11 @@ API_KEY = _get("api", "llm_key", "LLM_API_KEY", "")
 BASE_URL = _get("api", "llm_base_url", "LLM_BASE_URL", "https://api.aitunnel.ru/v1/")
 MODEL = _get("api", "llm_model", "LLM_MODEL", "gemini-3.1-flash-lite-preview")
 
-# Context classifier — Llama 3.2 3B для классификации намерений
+# Context classifier — та же модель что и основная
 CLASSIFIER_MODEL = _get(
-    "api", "classifier_model", "CLASSIFIER_MODEL", "gemini-2.0-flash-exp"
+    "api", "classifier_model", "CLASSIFIER_MODEL", MODEL
 )
-CLASSIFIER_MAX_TOKENS = 10  # только JSON с контекстом
+CLASSIFIER_MAX_TOKENS = 60  # JSON с intent + confidence + entities
 
 # Telegram
 TG_BOT_TOKEN = _get("api", "tg_token", "TG_BOT_TOKEN", "")

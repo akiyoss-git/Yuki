@@ -19,7 +19,7 @@ from core.intent_classifier import classify as classify_intent
 from services import birthdays as birthday_service
 from services import obsidian, tg_bot
 from config import MEMORY_BACKEND
-from services.llm import generate_phrase, update_memory, update_relationship
+from services.llm import generate_phrase, generate_command_phrase, update_memory, update_relationship
 
 _PRAISE_WORDS = (
     "молодец",
@@ -257,33 +257,51 @@ class DialogueMixin:
             f"[intent] {msg!r} → {intent} (conf={confidence:.2f}, entities={entities})"
         )
 
-        # Обработка команд
-        if intent == "play_anime" and confidence > 0.6:
-            title = entities.get("title", "")
-            self._handle_play_anime(title)
-            return
+        # Обработка команд — через LLM с учётом настроения/времени/отношений
+        _COMMAND_INTENTS = {"play_anime", "play_music", "weather", "set_reminder"}
+        _MEDIA_ACTIONS = {"louder", "quieter", "pause", "next", "stop"}
 
-        if intent == "play_music" and confidence > 0.6:
-            artist = entities.get("artist", "")
-            self._handle_play_music(artist)
-            return
+        is_command = intent in _COMMAND_INTENTS and confidence > 0.6
+        is_media_control = (
+            intent == "control"
+            and confidence > 0.6
+            and entities.get("action") in _MEDIA_ACTIONS
+        )
 
-        if intent == "control" and confidence > 0.6:
-            action = entities.get("action", "")
-            # Только реальные медиа-команды — умный дом идёт через fire("message")
-            _MEDIA_ACTIONS = {"louder", "quieter", "pause", "next", "stop"}
-            if action in _MEDIA_ACTIONS:
-                self._handle_control(action)
-                return
-            # Нет чёткого action — пускаем через моды (умный дом и т.д.)
+        if is_command or is_media_control:
+            self._llm_busy = True
+            wf = self._build_workflow_context()
+            _intent = intent
+            _entities = entities
 
-        if intent == "weather" and confidence > 0.6:
-            self._handle_weather()
-            return
+            def _cmd_cb(text, emotion, do_action, _i=_intent, _e=_entities):
+                self._llm_busy = False
+                phrase = text or "Окей."
+                em = emotion or "neutral"
+                shy = "shy" if em in SHY_EMOTIONS else "not shy"
+                self.root.after(0, lambda: self._show_phrase(phrase, em, shy))
+                if do_action:
+                    if _i == "play_anime":
+                        self.root.after(0, lambda: self._execute_play_anime(_e.get("title", "")))
+                    elif _i == "play_music":
+                        self.root.after(0, lambda: self._execute_play_music(_e.get("artist", "")))
+                    elif _i == "control":
+                        self.root.after(0, lambda: self._execute_control(_e.get("action", "")))
+                    elif _i == "weather":
+                        self.root.after(0, self._execute_weather)
+                    elif _i == "set_reminder":
+                        self.root.after(0, lambda: self._execute_reminder(_e.get("text", msg)))
 
-        if intent == "set_reminder" and confidence > 0.6:
-            text = entities.get("text", msg)
-            self._handle_reminder(text)
+            generate_command_phrase(
+                intent, entities, _cmd_cb,
+                user_message=msg,
+                music_track=wf["track_str"],
+                window_title=wf["window_title"],
+                window_exe=wf["window_exe"],
+                window_minutes=wf["window_minutes"],
+                workflow_context=wf["text"],
+                weather=wf.get("weather", ""),
+            )
             return
 
         # Если не команда — обычный диалог (включая вопросы)
@@ -351,117 +369,67 @@ class DialogueMixin:
     # Intent handlers
     # -----------------------------------------------------------------------
 
-    def _handle_play_anime(self, title: str) -> None:
-        """Обработка команды 'включи аниме'."""
-        self._llm_busy = True
-
-        # Пытаемся найти мод anime
+    def _execute_play_anime(self, title: str) -> None:
+        """Запускает аниме (вызывается только если Юки согласилась)."""
         try:
             from mods import anime as anime_mod
-
-            # Если "случайное" или пустое — запускаем случайное
             if not title or "случайн" in title.lower() or "рандом" in title.lower():
                 anime_mod.play_random()
             else:
                 anime_mod.search_and_play(title)
         except (ImportError, AttributeError) as e:
             log.debug(f"[intent] anime mod error: {e}")
-            self._show_phrase("Аниме мод не найден.", "annoyed")
 
-        self._llm_busy = False
-
-    def _handle_play_music(self, artist: str) -> None:
-        """Обработка команды 'включи музыку'."""
-        self._llm_busy = True
-
-        # Музыкальный сервис — только мониторинг, не управление
-        # Открываем Яндекс.Музыку в браузере
+    def _execute_play_music(self, artist: str) -> None:
+        """Открывает музыку (вызывается только если Юки согласилась)."""
         try:
             import subprocess
-
             url = (
                 f"https://music.yandex.ru/search?text={artist}"
                 if artist
                 else "https://music.yandex.ru"
             )
             subprocess.Popen(["start", url], shell=True)
-            self._show_phrase(f"Включаю музыку.", "pleased" if artist else "neutral")
         except Exception as e:
             log.debug(f"[intent] music open error: {e}")
-            self.show_phrase("Не удалось открыть музыку.", "annoyed")
 
-        self._llm_busy = False
-
-    def _handle_control(self, action: str) -> None:
-        """Обработка команд управления (громкость, пауза)."""
-        self._llm_busy = True
-
-        # Управление громкостью системы
+    def _execute_control(self, action: str) -> None:
+        """Управление медиа (вызывается только если Юки согласилась)."""
         try:
             import ctypes
-            import time
-
-            # Простое управление громкостью через клавиши
-            if action == "louder":
-                ctypes.windll.user32.keybd_event(0xAF, 0, 0, 0)  # VK_VOLUME_UP
-                ctypes.windll.user32.keybd_event(0xAF, 0, 2, 0)
-                self._show_phrase("Громче.", "neutral")
-            elif action == "quieter":
-                ctypes.windll.user32.keybd_event(0xAE, 0, 0, 0)  # VK_VOLUME_DOWN
-                ctypes.windll.user32.keybd_event(0xAE, 0, 2, 0)
-                self._show_phrase("Тише.", "neutral")
-            elif action == "pause":
-                ctypes.windll.user32.keybd_event(0xB3, 0, 0, 0)  # VK_MEDIA_PLAY_PAUSE
-                ctypes.windll.user32.keybd_event(0xB3, 0, 2, 0)
-                self._show_phrase("Пауза.", "neutral")
-            elif action == "next":
-                ctypes.windll.user32.keybd_event(0xB0, 0, 0, 0)  # VK_MEDIA_NEXT_TRACK
-                ctypes.windll.user32.keybd_event(0xB0, 0, 2, 0)
-                self._show_phrase("Дальше.", "neutral")
+            vk_map = {
+                "louder":  0xAF,  # VK_VOLUME_UP
+                "quieter": 0xAE,  # VK_VOLUME_DOWN
+                "pause":   0xB3,  # VK_MEDIA_PLAY_PAUSE
+                "next":    0xB0,  # VK_MEDIA_NEXT_TRACK
+            }
+            vk = vk_map.get(action)
+            if vk:
+                ctypes.windll.user32.keybd_event(vk, 0, 0, 0)
+                ctypes.windll.user32.keybd_event(vk, 0, 2, 0)
         except Exception as e:
             log.debug(f"[intent] control error: {e}")
 
-        self._llm_busy = False
-
-    def _handle_weather(self) -> None:
-        """Обработка запроса погоды."""
-        self._llm_busy = True
-
+    def _execute_weather(self) -> None:
+        """Показывает погоду в отдельном баббле (текст уже сказала Юки, это доп. данные)."""
         try:
             from config import WEATHER_CITY
             from services import weather as weather_service
-
-            # Запрашиваем погоду если ещё нет
             if not weather_service.get_weather():
                 weather_service._poll(WEATHER_CITY)
-
             w = weather_service.get_weather()
             if w:
                 self._show_phrase(f"{w['temp']}°C, {w['desc']}", "neutral")
-            else:
-                self._show_phrase("Не удалось узнать погоду.", "deadpan")
         except Exception as e:
             log.debug(f"[intent] weather error: {e}")
-            self._show_phrase("Не удалось узнать погоду.", "deadpan")
 
-        self._llm_busy = False
-
-    def _handle_reminder(self, text: str) -> None:
-        """Обработка напоминания."""
-        self._llm_busy = True
-
+    def _execute_reminder(self, text: str) -> None:
+        """Планирует напоминание (вызывается только если Юки согласилась)."""
         try:
             from services.reminders import ReminderService
-
-            # Создаём сервис и планируем на 5 минут
-            reminders = ReminderService()
-            reminders.schedule(5, text)
-            self._show_phrase("Напомню через 5 минут.", "pleased")
+            ReminderService().schedule(5, text)
         except Exception as e:
             log.debug(f"[intent] reminder error: {e}")
-            self._show_phrase("Не удалось поставить напоминание.", "annoyed")
-
-        self._llm_busy = False
 
     def _open_user_dialogue(self) -> None:
         """Пользователь сам открывает диалог с Юки (Ctrl+Alt+Y)."""

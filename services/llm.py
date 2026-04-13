@@ -213,6 +213,7 @@ def _build_system_prompt(
     user_message: str = "",
     proactive: bool = False,
     proactive_prompt: str = "",
+    action_mode: bool = False,
 ) -> str:
     from services import obsidian
     diary_p = _diary_path()
@@ -336,6 +337,22 @@ def _build_system_prompt(
         if proactive_prompt:
             proactive_section += f"Подсказка: {proactive_prompt}\n\n"
 
+    if action_mode:
+        json_schema = (
+            f"Отвечай ТОЛЬКО JSON без markdown.\n"
+            f'Формат: {{"t":"текст","e":"эмоция","do":true}}\n'
+            f'"do":true — выполнить действие, "do":false — отказать.\n'
+            f"Решение принимаешь сама: учитывай время, настроение, отношения.\n"
+            f"Эмоции: {EMOTIONS_LIST}."
+        )
+    else:
+        json_schema = (
+            f"Отвечай ТОЛЬКО JSON без markdown.\n"
+            f'Одна фраза: {{"t":"текст","e":"эмоция"}}\n'
+            f'Две фразы:  {{"t":"фраза1","e":"эмоция1","t2":"фраза2","e2":"эмоция2"}}\n'
+            f"Эмоции: {EMOTIONS_LIST}."
+        )
+
     prompt = (
         f"{soul}\n\n"
         f"---\n{memory}\n\n"
@@ -348,10 +365,7 @@ def _build_system_prompt(
         f"---\n"
         f"{_STYLE_RULES}\n\n"
         f"---\n"
-        f"Отвечай ТОЛЬКО JSON без markdown.\n"
-        f'Одна фраза: {{"t":"текст","e":"эмоция"}}\n'
-        f'Две фразы:  {{"t":"фраза1","e":"эмоция1","t2":"фраза2","e2":"эмоция2"}}\n'
-        f"Эмоции: {EMOTIONS_LIST}."
+        f"{json_schema}"
     )
     if use_cache:
         _prompt_cache["cache_key"] = cache_key
@@ -590,6 +604,109 @@ def generate_phrase(
         except Exception as e:
             log.debug(f"[llm error] {e}")
             callback(None, None, None, None)
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+# ---------------------------------------------------------------------------
+# generate_command_phrase
+# ---------------------------------------------------------------------------
+
+_COMMAND_DESCRIPTIONS = {
+    "play_anime":   "включить аниме",
+    "play_music":   "включить музыку",
+    "weather":      "узнать погоду",
+    "set_reminder": "поставить напоминание",
+    "control":      "управление медиа",
+}
+
+
+def generate_command_phrase(
+    intent: str,
+    entities: dict,
+    callback: Callable[[Optional[str], Optional[str], bool], None],
+    user_message: str = "",
+    music_track: str = "",
+    window_title: str = "",
+    window_exe: str = "",
+    window_minutes: int = 0,
+    workflow_context: str = "",
+    weather: str = "",
+) -> None:
+    """Генерирует ответ Юки на команду с учётом настроения/времени/отношений.
+
+    Callback: (text, emotion, do_action: bool)
+    do_action=True  — Юки согласилась выполнить команду
+    do_action=False — Юки отказала
+    """
+    action_desc = _COMMAND_DESCRIPTIONS.get(intent, intent)
+    situation = f"command_{intent}"
+
+    system_msg = _build_system_prompt(
+        situation=situation,
+        user_message=user_message,
+        action_mode=True,
+    )
+
+    ctx_parts = [f"Пользователь хочет: {action_desc}. {_time_hint()}."]
+    if workflow_context:
+        ctx_parts.append(f"---\n{workflow_context}")
+    elif window_title:
+        exe_part = f" ({window_exe})" if window_exe else ""
+        ctx_parts.append(f"Окно: «{window_title}»{exe_part}.")
+    if music_track:
+        ctx_parts.append(f"Играет: {music_track}.")
+    if weather:
+        ctx_parts.append(f"Погода: {weather}.")
+    hint = _recent_hint()
+    if hint:
+        ctx_parts.append(hint)
+    if user_message:
+        ctx_parts.append(f"Саша: {user_message}")
+    ctx_parts.append("Отвечай за Юки. JSON:")
+
+    user_msg = "\n".join(ctx_parts)
+    messages = [
+        {"role": "system", "content": system_msg},
+        {"role": "user", "content": user_msg},
+    ]
+
+    if DEBUG_NO_LLM:
+        threading.Thread(
+            target=lambda: callback(None, None, True), daemon=True
+        ).start()
+        return
+
+    def _worker():
+        try:
+            raw, cached, bal = _llm(messages, max_tokens=150, temperature=0.9)
+            raw = raw.strip()
+            _update_balance(bal)
+
+            if raw.startswith("```"):
+                raw = raw.split("```")[1]
+                if raw.startswith("json"):
+                    raw = raw[4:]
+                raw = raw.strip()
+
+            parsed    = json.loads(raw)
+            text      = _wrap_text(str(parsed.get("t", "")).strip().strip('"\'«»'))
+            emotion   = str(parsed.get("e", "neutral")).lower().strip()
+            do_action = bool(parsed.get("do", True))
+
+            if emotion not in VALID_EMOTIONS:
+                emotion = "neutral"
+
+            log.debug(f"[llm command] intent={intent} do={do_action} text={text!r}")
+
+            if text:
+                _recent_phrases.append(text)
+                _tlog.log_dialogue(system_msg, [], user_message, text, emotion, situation)
+
+            callback(text, emotion, do_action)
+        except Exception as e:
+            log.debug(f"[llm command error] {e}")
+            callback(None, None, True)  # fallback: выполняем действие
 
     threading.Thread(target=_worker, daemon=True).start()
 
