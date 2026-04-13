@@ -231,6 +231,9 @@ class PlugPlayManager:
         if mod_manager:
             mod_manager.reload_all()
             log.debug("[plugplay] модули перезапущены")
+            # Обновляем capabilities — новый мод мог добавить hover-хук
+            if hasattr(self._app, "_broadcast_capabilities"):
+                self._app._broadcast_capabilities()
 
     def _on_mod_changed(self, mod_name: str) -> None:
         """
@@ -248,6 +251,9 @@ class PlugPlayManager:
             if mod_manager:
                 # Тихая перезагрузка без уведомления
                 mod_manager.reload_single(mod_name)
+                # Мод мог добавить/убрать hover-хук — обновляем capabilities
+                if hasattr(self._app, "_broadcast_capabilities"):
+                    self._app._broadcast_capabilities()
 
         # Небольшая задержка чтобы файл успел записаться
         self._app._sched.after(1000, _reload)

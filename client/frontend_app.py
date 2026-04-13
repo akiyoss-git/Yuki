@@ -236,7 +236,8 @@ class FrontendApp(BlinkStretchMixin):
 
         # Capability negotiation — заполняется при получении capabilities от backend
         self._active_hooks: set[str] = set()
-        self._capabilities_applied = False  # PTT/context запускаем только один раз
+        self._ptt_started = False       # PTT запускаем только один раз
+        self._context_started = False   # context polling запускаем только один раз
 
         # WS клиент
         self._animation_started = False  # защита от дублирования при реконнекте
@@ -531,17 +532,21 @@ class FrontendApp(BlinkStretchMixin):
         self._player.push(data)
 
     def _apply_capabilities(self, hooks: list) -> None:
-        """Применяет capabilities от backend: обновляет active_hooks и запускает нужные сервисы."""
+        """Применяет capabilities от backend: обновляет active_hooks и запускает нужные сервисы.
+
+        Может вызываться несколько раз (при reload модов) — сервисы стартуют
+        только один раз каждый, даже если capabilities пришли повторно.
+        """
         self._active_hooks = set(hooks)
         log.debug(f"[frontend] capabilities: {sorted(self._active_hooks)}")
 
-        # PTT и context_update запускаем только один раз
-        if not self._capabilities_applied:
-            self._capabilities_applied = True
-            if "ptt" in self._active_hooks:
-                self.root.after(0, self._start_ptt)
-            if "context_update" in self._active_hooks:
-                self.root.after(5_000, self._poll_context)
+        if "ptt" in self._active_hooks and not self._ptt_started:
+            self._ptt_started = True
+            self.root.after(0, self._start_ptt)
+
+        if "context_update" in self._active_hooks and not self._context_started:
+            self._context_started = True
+            self.root.after(5_000, self._poll_context)
 
     def _on_ws_connected(self) -> None:
         log.debug("[frontend] подключён к backend")

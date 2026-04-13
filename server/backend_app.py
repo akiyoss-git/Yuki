@@ -428,6 +428,16 @@ class BackendApp(
             "shy": self._current_shy,
         }
 
+    def _broadcast_capabilities(self) -> None:
+        """Пересчитывает и рассылает capabilities всем подключённым фронтендам.
+
+        Вызывается после загрузки/перезагрузки модов — чтобы фронтенд
+        активировал нужные каналы (hover, ptt и т.д.) без реконнекта.
+        """
+        from server.app import _build_capabilities
+        msg = _build_capabilities(self)
+        self._ws_broadcast(msg)
+
     def get_frontend_capabilities(self) -> list[str]:
         """Возвращает список событий которые frontend должен слать бэкенду.
 
