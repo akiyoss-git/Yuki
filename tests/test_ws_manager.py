@@ -114,3 +114,139 @@ class TestWSConnectionManager:
             ws1.send_text.assert_called_once()
             ws2.send_text.assert_called_once()
         _run(_test())
+
+
+# ---------------------------------------------------------------------------
+# Summon / presence tests
+# ---------------------------------------------------------------------------
+
+class TestSummon:
+
+    def test_first_client_becomes_active(self):
+        async def _test():
+            mgr = WSConnectionManager()
+            ws = _make_mock_ws()
+            await mgr.connect(ws)
+            assert mgr._active_ws is ws
+        _run(_test())
+
+    def test_second_client_does_not_steal_active(self):
+        async def _test():
+            mgr = WSConnectionManager()
+            ws1 = _make_mock_ws()
+            ws2 = _make_mock_ws()
+            await mgr.connect(ws1)
+            await mgr.connect(ws2)
+            assert mgr._active_ws is ws1
+        _run(_test())
+
+    def test_summon_changes_active_ws(self):
+        async def _test():
+            mgr = WSConnectionManager()
+            ws1 = _make_mock_ws()
+            ws2 = _make_mock_ws()
+            await mgr.connect(ws1)
+            await mgr.connect(ws2)
+            await mgr.summon(ws2)
+            assert mgr._active_ws is ws2
+        _run(_test())
+
+    def test_summon_sends_dismissed_to_others(self):
+        async def _test():
+            mgr = WSConnectionManager()
+            ws1 = _make_mock_ws()
+            ws2 = _make_mock_ws()
+            await mgr.connect(ws1)
+            await mgr.connect(ws2)
+
+            ws1.send_text.reset_mock()
+            ws2.send_text.reset_mock()
+
+            await mgr.summon(ws2)
+
+            # ws1 должен получить dismissed
+            calls_ws1 = [c.args[0] for c in ws1.send_text.call_args_list]
+            assert any('"dismissed"' in m for m in calls_ws1)
+
+        _run(_test())
+
+    def test_summon_sends_summoned_to_caller(self):
+        async def _test():
+            mgr = WSConnectionManager()
+            ws1 = _make_mock_ws()
+            ws2 = _make_mock_ws()
+            await mgr.connect(ws1)
+            await mgr.connect(ws2)
+
+            ws2.send_text.reset_mock()
+            await mgr.summon(ws2)
+
+            calls_ws2 = [c.args[0] for c in ws2.send_text.call_args_list]
+            assert any('"summoned"' in m for m in calls_ws2)
+
+        _run(_test())
+
+    def test_summon_does_not_dismiss_caller(self):
+        async def _test():
+            mgr = WSConnectionManager()
+            ws1 = _make_mock_ws()
+            ws2 = _make_mock_ws()
+            await mgr.connect(ws1)
+            await mgr.connect(ws2)
+
+            ws2.send_text.reset_mock()
+            await mgr.summon(ws2)
+
+            calls_ws2 = [c.args[0] for c in ws2.send_text.call_args_list]
+            assert not any('"dismissed"' in m for m in calls_ws2)
+
+        _run(_test())
+
+    def test_active_disconnect_promotes_next(self):
+        async def _test():
+            mgr = WSConnectionManager()
+            ws1 = _make_mock_ws()
+            ws2 = _make_mock_ws()
+            await mgr.connect(ws1)
+            await mgr.connect(ws2)
+            assert mgr._active_ws is ws1
+
+            await mgr.disconnect(ws1)
+            assert mgr._active_ws is ws2
+        _run(_test())
+
+    def test_non_active_disconnect_keeps_active(self):
+        async def _test():
+            mgr = WSConnectionManager()
+            ws1 = _make_mock_ws()
+            ws2 = _make_mock_ws()
+            await mgr.connect(ws1)
+            await mgr.connect(ws2)
+
+            await mgr.disconnect(ws2)  # ws2 не активный
+            assert mgr._active_ws is ws1
+        _run(_test())
+
+    def test_last_client_disconnect_clears_active(self):
+        async def _test():
+            mgr = WSConnectionManager()
+            ws = _make_mock_ws()
+            await mgr.connect(ws)
+            await mgr.disconnect(ws)
+            assert mgr._active_ws is None
+        _run(_test())
+
+    def test_summon_solo_client_is_noop(self):
+        """Единственный клиент зовёт себя — dismissed никому не шлётся."""
+        async def _test():
+            mgr = WSConnectionManager()
+            ws = _make_mock_ws()
+            await mgr.connect(ws)
+
+            ws.send_text.reset_mock()
+            await mgr.summon(ws)
+
+            calls = [c.args[0] for c in ws.send_text.call_args_list]
+            assert not any('"dismissed"' in m for m in calls)
+            assert any('"summoned"' in m for m in calls)
+        _run(_test())
