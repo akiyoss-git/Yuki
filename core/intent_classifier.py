@@ -38,6 +38,7 @@ _cache_lock = threading.Lock()
 
 # Системный промпт
 SYSTEM_PROMPT = """\
+/no_think
 Ты классификатор намерений пользователя. Определи что хочет Саша по его фразе.
 
 Возможные намерения (intent):
@@ -86,6 +87,9 @@ SYSTEM_PROMPT = """\
 
 _client = openai.OpenAI(api_key=API_KEY, base_url=BASE_URL, timeout=10.0)
 
+# Дополнительные параметры для LLM-вызова (например {"think": False} для qwen3 через Ollama)
+_LLM_EXTRA_BODY: dict = {}
+
 
 def _classify_llm(text: str) -> dict:
     """Вызывает LLM для классификации намерения."""
@@ -100,11 +104,20 @@ def _classify_llm(text: str) -> dict:
             ],
             max_tokens=CLASSIFIER_MAX_TOKENS,
             temperature=0.1,
+            **({"extra_body": _LLM_EXTRA_BODY} if _LLM_EXTRA_BODY else {}),
         )
         raw = resp.choices[0].message.content or '{"intent": "unknown"}'
         raw = raw.strip()
 
-        # Парсим JSON
+        # Убираем thinking-теги (qwen3 и др.) — полные и обрезанные
+        import re as _re
+        raw = _re.sub(r"<think>.*?</think>", "", raw, flags=_re.DOTALL).strip()
+        raw = _re.sub(r"<think>.*", "", raw, flags=_re.DOTALL).strip()
+
+        # Парсим JSON — ищем первый { на случай любого префикса
+        brace_idx = raw.find("{")
+        if brace_idx > 0:
+            raw = raw[brace_idx:]
         if raw.startswith("```"):
             raw = raw.split("```")[1]
             if raw.startswith("json"):
