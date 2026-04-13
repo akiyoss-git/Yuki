@@ -1,6 +1,6 @@
 # Документация Юки
 
-**Последнее обновление:** 12.04.2026
+**Последнее обновление:** 13.04.2026
 
 ---
 
@@ -8,7 +8,7 @@
 
 | Файл | Описание |
 |------|----------|
-| [BACKEND_FRONTEND.md](BACKEND_FRONTEND.md) | **Backend/Frontend split** — архитектура, WS-протокол, режимы запуска |
+| [BACKEND_FRONTEND.md](BACKEND_FRONTEND.md) | **Backend/Frontend split** — архитектура, WS-протокол, аудио стриминг, PTT |
 | [YMP_PROTOCOL.md](YMP_PROTOCOL.md) | Yuki Mod Protocol — создание модов, API хуков |
 | [YUKI_MODULAR_ARCHITECTURE.md](YUKI_MODULAR_ARCHITECTURE.md) | Архитектура проекта |
 | [ENV_SETUP.md](ENV_SETUP.md) | Настройка yuki.conf, ключи API, LightRAG |
@@ -52,16 +52,14 @@ pip install -r requirements.txt
 
 # Настроить конфиг
 copy yuki.conf.example yuki.conf
-# Заполнить yuki.conf
+# Заполнить yuki.conf (llm_key, tg_token, ears.headless = true)
 
-# Запустить (монолит — как раньше)
-python mascot.py
+# Вариант A — раздельно (рекомендуется)
+python backend.py --port 7532      # Терминал 1 (можно на сервере)
+python frontend.py ws://localhost:7532/ws  # Терминал 2 (рабочая машина)
 
-# Запустить headless backend
-python backend.py --port 7532
-
-# Запустить только frontend (если backend уже запущен)
-python frontend.py ws://localhost:7532/ws
+# Вариант B — всё в одном процессе
+python app_combined.py
 ```
 
 ---

@@ -1,7 +1,7 @@
 # Yuki — Персональный AI-маскот
 
-**Версия:** 0.3.0
-**Платформа:** Windows 10/11
+**Версия:** 0.4.0  
+**Платформа:** Windows 10/11  
 **Python:** 3.13
 
 ---
@@ -10,13 +10,32 @@
 
 Yuki — персональный AI-маскот на рабочем столе.
 
-- Говорит (TTS через SAPI / внешний TTS-сервер)
-- Слушает (STT через Gemini, PTT Ctrl+Space)
+- Говорит (TTS через внешний TTS-сервер, аудио стримится на frontend)
+- Слушает (STT через Gemini API, PTT Ctrl+Space на frontend)
 - Наблюдает за активными приложениями и треком
 - Общается в Telegram
 - Помнит пользователя через LightRAG (граф-память)
 - Управляет Яндекс Умным домом
-- Поддерживает моды
+- Поддерживает моды (горячая перезагрузка, Plug & Play)
+
+---
+
+## Архитектура
+
+```
+BACKEND (мозг)              FRONTEND (тело)
+──────────────────          ─────────────────���────
+LLM (генерация фраз)        Рендеринг спрайта
+STT (Gemini API)            Воспроизведение TTS-аудио
+TTS (генерация)             Микрофон + PTT Ctrl+Space
+Память (LightRAG)           Активное окно (ctypes)
+Telegram бот                Анимация (blink/stretch)
+Мод-система (YMP)           Пузырь с текстом
+```
+
+Backend и frontend общаются через WebSocket (порт 7532):
+- JSON-сообщения — команды и события
+- Binary frames — float32 PCM аудио (TTS стриминг)
 
 ---
 
@@ -36,24 +55,38 @@ pip install -r requirements.txt
 copy yuki.conf.example yuki.conf
 ```
 
-Открыть `yuki.conf` и заполнить:
+Заполнить `yuki.conf`:
 
 ```toml
 [api]
-llm_key = "sk-..."
-tg_token = "..."
-tg_chat_id = 123456789
+llm_key    = "sk-..."
+tg_token   = "..."
 
 [memory]
-backend = lightrag
-lightrag_model = qwen3:8b
+backend              = lightrag
+lightrag_model       = qwen3:8b
 lightrag_query_model = qwen2.5:1.5b
+
+[ears]
+headless = true   # PTT работает на frontend, не на backend
 ```
 
 ### 3. Запустить
 
+**Вариант A — раздельно (рекомендуется):**
+
 ```bash
-python app.py
+# Терминал 1 — backend (можно на сервере)
+python backend.py --port 7532
+
+# Терминал 2 — frontend (на рабочей машине)
+python frontend.py ws://localhost:7532/ws
+```
+
+**Вариант B — в одном процессе:**
+
+```bash
+python app_combined.py
 ```
 
 ---
@@ -62,42 +95,64 @@ python app.py
 
 ```
 my-personal-alt-girl/
-├── app.py                    # Точка входа
-├── config.py                 # Конфигурация (читает yuki.conf)
-├── yuki.conf.example         # Пример конфига
-├── core/
-│   ├── mods_loader.py        # HookRegistry + ModAPI
-│   ├── intent_classifier.py  # Классификатор намерений
-│   └── context_classifier.py
-├── services/
-│   ├── lightrag_memory.py    # LightRAG граф-память
-│   ├── llm.py                # Генерация фраз, системный промпт
-│   ├── tts.py                # TTS (клиент)
-│   ├── tg_bot.py             # Telegram
-│   ├── music.py              # SMTC (Яндекс Музыка и др.)
-│   └── reminders.py          # Напоминания
-├── mods/
-│   ├── commands.py           # Медиа, громкость, помодоро
-│   ├── youtube.py            # YouTube
-│   ├── anime.py              # Аниме
-│   ├── yandex_smart_home.py  # Яндекс Умный дом
-│   ├── ears.py               # PTT STT (Ctrl+Space)
+├── backend.py              # Headless backend entry point
+├── frontend.py             # Tkinter frontend entry point
+├── app_combined.py         # Backend + frontend в одном процессе
+├── config.py               # Конфигурация (читает yuki.conf)
+├── yuki.conf.example       # Пример конфига
+│
+├── server/                 # Backend
+│   ├── app.py              # FastAPI + WSConnectionManager
+│   ├── backend_app.py      # BackendApp (вся логика без GUI)
+│   ├── scheduler.py        # BackendScheduler (asyncio)
+│   └── ws_protocol.py      # Константы WS-сообщений
+│
+├── client/                 # Frontend
+│   ├── frontend_app.py     # FrontendApp (Tkinter + PTT + аудиоплеер)
+│   └── ws_client.py        # WSClient (авто-реконнект, binary frames)
+│
+├── mixins/                 # Миксины логики (используются в BackendApp)
+│   ├── dialogue.py         # Диалог с LLM
+│   ├── periodic.py         # Периодические фразы
+│   ├── pomo.py             # Помодоро
+│   ├── away.py             # Режим "ушёл"
 │   └── ...
-├── mixins/
-│   ├── dialogue.py           # Диалог
-│   └── periodic.py           # Периодические задачи
-├── scripts/
-│   └── migrate_to_lightrag.py  # Миграция памяти из Obsidian
-└── memory/Yuki/lightrag/     # LightRAG граф (в .gitignore)
+│
+├── services/
+│   ├── lightrag_memory.py  # LightRAG граф-память
+│   ├── llm.py              # Генерация фраз + работа с памятью
+│   ├── tts_client.py       # TTS клиент (speak_stream_ws)
+│   ├── stt.py              # STT через Gemini API
+│   ├── tg_bot.py           # Telegram
+│   ├── music.py            # SMTC (Яндекс Музыка и др.)
+│   └── ...
+│
+├── mods/                   # Моды (горячая загрузка)
+│   ├── ears.py             # PTT / STT (headless-aware)
+│   ├── commands.py         # Медиа, громкость, помодоро
+│   ├── anime.py            # Аниме
+│   ├── yandex_smart_home.py
+│   └── ...
+│
+├── core/
+│   ├── mods_loader.py      # HookRegistry + ModAPI + FakeMenu
+│   ├── window_utils.py     # Определение активного окна (ctypes)
+│   └── ...
+│
+└── docs/                   # Документация
+    ├── BACKEND_FRONTEND.md
+    ├── YMP_PROTOCOL.md
+    └── ...
 ```
 
 ---
 
 ## Управление
 
-- **ПКМ по Юки** — контекстное меню
-- **Ctrl+Space** — голосовая команда (PTT)
-- **Клик** — диалог
+- **ПКМ по Юки** — контекстное меню (Away, Помодоро, Моды)
+- **Ctrl+Space** — PTT голосовая команда (запись на frontend → STT на backend)
+- **Клик по спрайту** — реакция / диалог
+- **Мышь над спрайтом** — зоны касания (голова, лицо, плечи, грудь)
 
 ---
 
@@ -105,36 +160,33 @@ my-personal-alt-girl/
 
 Юки использует два уровня памяти:
 
-- **LightRAG** (`services/lightrag_memory.py`) — семантический граф знаний о пользователе. Запись через `qwen3:8b`, запросы через `qwen2.5:1.5b` (naive-режим).
+- **LightRAG** (`services/lightrag_memory.py`) — семантический граф знаний о пользователе. Запись через `qwen3:8b`, запросы через `qwen2.5:1.5b`.
 - **JSON-файлы** (`services/obsidian.py`) — оперативные данные: relationship, mood, напоминания.
 
-### Миграция из Obsidian
-
 ```bash
+# Миграция из старого формата Obsidian
 python scripts/migrate_to_lightrag.py
 ```
 
 ---
 
-## Яндекс Умный дом
-
-Токен хранится в `mods/.yandex_smart_home.json` (в .gitignore).
-Настройка: запусти `mods/get_yandex_token.ps1`.
-
----
-
 ## Моды
 
-Каждый мод — это `.py` файл в `mods/` с функцией `setup(api)`:
+Каждый мод — `.py` файл в `mods/` с функцией `setup(api)`:
 
 ```python
 def setup(api):
     @api.on("open", "steam")
     def on_steam(app):
         api.show_phrase("Стим?", "smug")
+
+    @api.on("right_click_menu")
+    def on_menu(menu):
+        menu.add_command(label="Моя команда", command=my_fn)
 ```
 
-Подробнее: `docs/YMP_PROTOCOL.md`
+Моды работают в обоих режимах (backend + frontend, combined) без изменений.  
+Подробнее: [`docs/YMP_PROTOCOL.md`](docs/YMP_PROTOCOL.md)
 
 ---
 
@@ -142,12 +194,13 @@ def setup(api):
 
 | Файл | Описание |
 |------|----------|
-| `docs/YMP_PROTOCOL.md` | Создание модов (YMP API) |
-| `docs/ENV_SETUP.md` | Настройка конфига и ключей |
-| `docs/DEPENDENCIES.md` | Зависимости |
-| `docs/YUKI_MODULAR_ARCHITECTURE.md` | Архитектура |
-| `docs/HOTSWAP_MODULES.md` | Hot Swap система |
-| `docs/PLUGPLAY.md` | Plug & Play моды |
+| [`docs/BACKEND_FRONTEND.md`](docs/BACKEND_FRONTEND.md) | Архитектура, WS-протокол, поток данных PTT |
+| [`docs/YMP_PROTOCOL.md`](docs/YMP_PROTOCOL.md) | Создание модов (YMP API) |
+| [`docs/ENV_SETUP.md`](docs/ENV_SETUP.md) | Настройка конфига и ключей |
+| [`docs/DEPENDENCIES.md`](docs/DEPENDENCIES.md) | Зависимости |
+| [`docs/HOTSWAP_MODULES.md`](docs/HOTSWAP_MODULES.md) | Hot Swap система |
+| [`docs/PLUGPLAY.md`](docs/PLUGPLAY.md) | Plug & Play моды |
+| [`docs/SESSION_SUMMARY.md`](docs/SESSION_SUMMARY.md) | История изменений по сессиям |
 
 ---
 
