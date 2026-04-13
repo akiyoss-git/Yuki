@@ -22,6 +22,7 @@
 
 | Файл | Описание |
 |------|----------|
+| [LINUX_CLIENT_PLAN.md](LINUX_CLIENT_PLAN.md) | **План Linux-клиента** — отдельный `frontend_app_linux.py` |
 | [IDEAS_EXPANDED.md](IDEAS_EXPANDED.md) | Идеи с оценкой |
 | [SESSION_SUMMARY.md](SESSION_SUMMARY.md) | Итоги сессий разработки |
 | [MODS_DEPENDENCIES.md](MODS_DEPENDENCIES.md) | Зависимости отдельных модов |
