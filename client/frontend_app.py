@@ -234,6 +234,10 @@ class FrontendApp(BlinkStretchMixin):
         self._ptt_recording = False
         self._ptt_buf: list = []
 
+        # Capability negotiation — заполняется при получении capabilities от backend
+        self._active_hooks: set[str] = set()
+        self._capabilities_applied = False  # PTT/context запускаем только один раз
+
         # WS клиент
         self._animation_started = False  # защита от дублирования при реконнекте
 
@@ -345,6 +349,9 @@ class FrontendApp(BlinkStretchMixin):
                 self._ws.send({"type": "speak_end", "speak_id": sid})
             self._current_speak_id = None
 
+        elif msg_type == "capabilities":
+            self._apply_capabilities(msg.get("hooks", []))
+
         elif msg_type == "pong":
             pass
 
@@ -445,10 +452,12 @@ class FrontendApp(BlinkStretchMixin):
         self._ws.send({"type": "right_click"})
 
     def _on_hover_enter(self, event: tk.Event) -> None:
-        self._ws.send({"type": "hover_enter"})
+        if "hover" in self._active_hooks:
+            self._ws.send({"type": "hover_enter"})
 
     def _on_hover_leave(self, event: tk.Event) -> None:
-        self._ws.send({"type": "hover_leave"})
+        if "hover" in self._active_hooks:
+            self._ws.send({"type": "hover_leave"})
         self._cancel_touch()
 
     def _on_mouse_motion(self, event: tk.Event) -> None:
@@ -521,6 +530,19 @@ class FrontendApp(BlinkStretchMixin):
         """Принимаем PCM-чанк в фоновом потоке — кладём в плеер (thread-safe)."""
         self._player.push(data)
 
+    def _apply_capabilities(self, hooks: list) -> None:
+        """Применяет capabilities от backend: обновляет active_hooks и запускает нужные сервисы."""
+        self._active_hooks = set(hooks)
+        log.debug(f"[frontend] capabilities: {sorted(self._active_hooks)}")
+
+        # PTT и context_update запускаем только один раз
+        if not self._capabilities_applied:
+            self._capabilities_applied = True
+            if "ptt" in self._active_hooks:
+                self.root.after(0, self._start_ptt)
+            if "context_update" in self._active_hooks:
+                self.root.after(5_000, self._poll_context)
+
     def _on_ws_connected(self) -> None:
         log.debug("[frontend] подключён к backend")
         # blink + stretch запускаем только один раз (не дублируем при реконнекте)
@@ -528,8 +550,7 @@ class FrontendApp(BlinkStretchMixin):
             self._animation_started = True
             self.root.after(3000, self._schedule_blink)
             self.root.after(10_000, self._schedule_stretch)
-            self.root.after(0, self._start_ptt)
-            self.root.after(5_000, self._poll_context)
+            # PTT и context_update стартуют в _apply_capabilities после получения capabilities
 
     def _on_ws_disconnected(self) -> None:
         log.debug("[frontend] отключён от backend — ожидание реконнекта")

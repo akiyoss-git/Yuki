@@ -200,13 +200,15 @@ def create_fastapi_app(manager: WSConnectionManager, app_ref: Any = None) -> "Fa
     async def websocket_endpoint(ws: WebSocket):
         await manager.connect(ws)
         try:
-            # Отправляем state_sync при подключении
+            # Отправляем state_sync + capabilities при подключении
             if app_ref is not None:
                 sync_msg = _build_state_sync(app_ref)
                 await ws.send_text(json.dumps(sync_msg, ensure_ascii=False))
                 zones_msg = _build_touch_zones(app_ref)
                 if zones_msg:
                     await ws.send_text(json.dumps(zones_msg, ensure_ascii=False))
+                caps_msg = _build_capabilities(app_ref)
+                await ws.send_text(json.dumps(caps_msg, ensure_ascii=False))
 
             while True:
                 raw = await ws.receive_text()
@@ -251,6 +253,9 @@ def create_fastapi_app(manager: WSConnectionManager, app_ref: Any = None) -> "Fa
             mm = get_mod_manager()
             if mm:
                 mm.reload_all()
+                # Перешлём обновлённые capabilities всем фронтендам
+                caps_msg = _build_capabilities(app_ref)
+                await manager.broadcast(caps_msg)
                 return {"ok": True}
         except Exception as e:
             return {"ok": False, "error": str(e)}
@@ -270,6 +275,17 @@ def _build_state_sync(app) -> dict:
         "emotion": getattr(app, "_current_emotion", "neutral"),
         "shy": getattr(app, "_current_shy", "not shy"),
     }
+
+
+def _build_capabilities(app) -> dict:
+    """Возвращает capabilities message для frontend."""
+    hooks = []
+    if hasattr(app, "get_frontend_capabilities"):
+        try:
+            hooks = app.get_frontend_capabilities()
+        except Exception:
+            pass
+    return {"type": "capabilities", "hooks": hooks}
 
 
 def _build_touch_zones(app) -> Optional[dict]:

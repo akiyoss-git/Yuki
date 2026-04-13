@@ -428,6 +428,31 @@ class BackendApp(
             "shy": self._current_shy,
         }
 
+    def get_frontend_capabilities(self) -> list[str]:
+        """Возвращает список событий которые frontend должен слать бэкенду.
+
+        Вызывается при подключении клиента и после перезагрузки модов.
+        Frontend активирует только те каналы, которые есть в этом списке.
+        """
+        caps = [
+            "click",       # всегда — тык
+            "touch",       # всегда — зоны касания
+            "dialogue",    # всегда — ввод текста
+            "context_update",  # всегда — бэкенд строит workflow контекст
+        ]
+
+        # hover — только если есть мод с @api.on("hover")
+        registry = getattr(self, "_hook_registry", None)
+        if registry and registry._hooks.get("hover"):
+            caps.append("hover")
+
+        # ptt — только если уши на фронтенде (headless-режим)
+        from config import EARS_HEADLESS
+        if EARS_HEADLESS:
+            caps.append("ptt")
+
+        return caps
+
     # ── Touch events from WS ──────────────────────────────────────────────────
 
     def _trigger_touch_from_ws(self, zone: str, ticks: int = 1) -> None:
