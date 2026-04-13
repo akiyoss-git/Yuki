@@ -3,6 +3,10 @@ TTS Client — синтез речи через локальный TTS серв�
 
 Работает с любым сервером, реализующим Yuki TTS API (см. TTS_API.md).
 Использует /tts/stream для минимальной задержки: аудио играет пока XTTS генерирует.
+
+Если XTTS недоступен (circuit breaker открыт или запрос упал) — автоматический
+fallback на pyttsx3 (системный TTS, Windows SAPI). Аудио играет локально
+на backend-машине; пузырь с текстом на frontend показывается в любом случае.
 """
 
 import threading
@@ -79,6 +83,34 @@ def get_circuit_breaker() -> _TTSCircuitBreaker:
 
 
 # ---------------------------------------------------------------------------
+# pyttsx3 fallback
+# ---------------------------------------------------------------------------
+
+def _speak_pyttsx3(text: str, on_done: Optional[Callable] = None) -> None:
+    """Синтез через pyttsx3 (Windows SAPI / espeak). Блокирующий, запускать в thread.
+
+    Вызывает on_done() по завершению — независимо от успеха/ошибки.
+    """
+    try:
+        import pyttsx3  # type: ignore
+        engine = pyttsx3.init()
+        engine.say(text)
+        engine.runAndWait()
+        engine.stop()
+        log.debug("[pyttsx3] воспроизведено")
+    except ImportError:
+        log.warning("[pyttsx3] не установлен — pip install pyttsx3")
+    except Exception as e:
+        log.warning(f"[pyttsx3] ошибка: {e}")
+    finally:
+        if on_done:
+            try:
+                on_done()
+            except Exception:
+                pass
+
+
+# ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
 
@@ -100,7 +132,20 @@ def speak(
     on_start: Optional[Callable] = None,
     on_done: Optional[Callable] = None,
 ) -> bool:
-    """Стриминговое воспроизведение: аудио начинает играть до конца генерации."""
+    """Стриминговое воспроизведение: аудио начинает играть до конца генерации.
+
+    При недоступности XTTS автоматически переходит на pyttsx3 fallback.
+    """
+    if _cb.is_open():
+        log.warning("[xtts] circuit breaker активен — speak() fallback на pyttsx3")
+        if on_start:
+            try:
+                on_start()
+            except Exception:
+                pass
+        threading.Thread(target=_speak_pyttsx3, args=(text, on_done), daemon=True).start()
+        return True
+
     try:
         import requests
         import sounddevice as sd
@@ -200,7 +245,14 @@ def speak(
         return True
 
     except Exception as e:
-        log.debug(f"[xtts] ошибка: {e}")
+        _cb.record_failure()
+        log.warning(f"[xtts] speak() ошибка — fallback на pyttsx3: {e}")
+        if on_start:
+            try:
+                on_start()
+            except Exception:
+                pass
+        threading.Thread(target=_speak_pyttsx3, args=(text, on_done), daemon=True).start()
         return False
 
 
@@ -218,16 +270,13 @@ def speak_stream_ws(
     Запускается в отдельном daemon thread — не блокирует event loop.
     """
     def _run():
-        # Circuit breaker — skip HTTP when TTS is known to be down
+        # Circuit breaker open → pyttsx3 fallback без HTTP запроса
         if _cb.is_open():
-            log.warning("[xtts] circuit breaker активен — пропускаем TTS")
-            if on_done:
-                try:
-                    on_done()
-                except Exception:
-                    pass
+            log.warning("[xtts] circuit breaker активен — fallback на pyttsx3")
+            _speak_pyttsx3(text, on_done)
             return
 
+        success = False
         try:
             import requests
 
@@ -240,26 +289,29 @@ def speak_stream_ws(
             if not resp.ok:
                 _cb.record_failure()
                 log.warning(f"[xtts] speak_stream_ws ошибка: {resp.status_code} {resp.text[:100]}")
-                return  # on_done fires in finally
-
-            for chunk in resp.iter_content(chunk_size=8192):
-                if chunk and on_chunk:
-                    try:
-                        on_chunk(chunk)
-                    except Exception as e:
-                        log.debug(f"[xtts] on_chunk error: {e}")
-
-            _cb.record_success()
+            else:
+                for chunk in resp.iter_content(chunk_size=8192):
+                    if chunk and on_chunk:
+                        try:
+                            on_chunk(chunk)
+                        except Exception as e:
+                            log.debug(f"[xtts] on_chunk error: {e}")
+                _cb.record_success()
+                success = True
 
         except Exception as e:
             _cb.record_failure()
             log.warning(f"[xtts] speak_stream_ws ошибка стрима: {e}")
-        finally:
+
+        if success:
             if on_done:
                 try:
                     on_done()
                 except Exception:
                     pass
+        else:
+            # XTTS упал — воспроизводим через pyttsx3
+            _speak_pyttsx3(text, on_done)
 
     threading.Thread(target=_run, daemon=True).start()
     return True
