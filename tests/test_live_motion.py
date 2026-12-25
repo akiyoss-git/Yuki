@@ -1,0 +1,142 @@
+import sys
+from unittest.mock import MagicMock
+
+import numpy as np
+import pytest
+
+from client.audio_player import AudioPlayer
+from services.beat import Detector, Loopback, pulse
+from ui.rig import Motion
+
+
+@pytest.mark.parametrize("rate", [24000, 44100, 48000])
+def test_kicks_and_pause(rate):
+    detector = Detector(rate)
+    t = np.arange(rate*4) / rate
+    phase = t % .5
+    audio = .44*np.exp(-22*phase)*np.sin(2*np.pi*65*phase)
+    audio[(t >= 1.5) & (t < 2.5)] = 0
+    hits = [i/100 for i, block in enumerate(audio.reshape(-1, detector.hop))
+            if detector.feed(block)]
+    assert hits == pytest.approx([0, .5, 1, 2.5, 3, 3.5], abs=.03)
+
+
+def test_music_nod_stays_close_to_rest_pose():
+    music, rest = Motion(), Motion()
+    offsets = []
+    for frame in range(120):
+        t = frame / 30
+        nod = music.sample(t, "music", beat=pulse(t % .5))
+        idle = rest.sample(t, "music")
+        anchor = np.array([284., 412., 1.])
+        offsets.append(((nod.matrix() - idle.matrix()) @ anchor)[1] / 2)
+    assert 1 < max(offsets) < 3.6
+    assert min(offsets) > -1.2
+
+
+def test_reject_microphone(monkeypatch):
+    audio = MagicMock()
+    monkeypatch.setitem(sys.modules, "pyaudiowpatch", audio)
+    api = audio.PyAudio.return_value.__enter__.return_value
+    api.get_default_wasapi_loopback.return_value = {"isLoopbackDevice": False}
+    listener = Loopback()
+    with pytest.raises(LookupError):
+        listener._read(listener.stop_event)
+    api.open.assert_not_called()
+
+
+def test_mouth_follows_playback():
+    player = AudioPlayer()
+    player._stream = object()
+    player.push(np.full(480, .04, dtype="<f4").tobytes())
+    assert player.mouth_level(0) == 0
+    out = np.empty((480, 1), np.float32)
+    player._render(out, 480, None, None)
+    assert player.mouth_level(.02) > .3
+    player._render(out, 480, None, None)
+    assert player.mouth_level(.04) == 0
+
+
+def test_eyes_lead_head_and_listening_centers_gaze():
+    motion = Motion()
+    motion.sample(0)
+    first = motion.sample(.033, target=(2., .8))
+    assert first.gaze > 1 and abs(first.x) < .1
+    for i in range(2, 15):
+        pose = motion.sample(i/30, target=(2., .8))
+    assert pose.x > 1
+    for i in range(15, 30):
+        pose = motion.sample(i/30, target=(2., .8), listening=True)
+    assert abs(pose.gaze) < .01 and pose.roll < -2
+
+
+def test_speech_shape_changes_at_equal_volume():
+    player = AudioPlayer()
+    widths = []
+    for frequency in [150, 2000]:
+        tone = .18*np.sin(2*np.pi*frequency*np.arange(480)/24000)
+        player._blocks.append(tone.astype(np.float32))
+        player._render(np.empty((480, 1), np.float32), 480, None, None)
+        widths.append(player.spread)
+    assert widths[1] > widths[0] + .5
+
+
+def test_render_gaze_and_blush():
+    from pathlib import Path
+    from ui.rig import Rig, Pose
+
+    rig = Rig(Path(__file__).resolve().parents[1] / "assets" / "build-a-girl")
+    pose = Pose(gaze=np.float64(2.), gaze_y=np.float64(-.7))
+    left = np.asarray(rig.render(0, pose, "neutral"))
+    right = np.asarray(rig.render(.04, Pose(gaze=-2.), "neutral"))
+    assert np.any(left != right)
+    assert np.array_equal(left[:135], right[:135])
+    rig.render(.08, pose, "embarrassed")
+    initial = rig.flush
+    rig.render(.12, pose, "neutral")
+    assert 0 < rig.flush < initial < 1
+
+
+def test_visemes_follow_dac_and_skip_underruns(monkeypatch):
+    from types import SimpleNamespace
+    monkeypatch.setattr("client.audio_player.monotonic", lambda: 10.)
+    player = AudioPlayer()
+    player._stream = object()
+    player.set_cues([(0, -1), (0, 21), (240, 2), (480, 7)])
+    player.push(np.full(480, .04, dtype="<f4").tobytes())
+    out = np.empty((480, 1), np.float32)
+    timing = SimpleNamespace(currentTime=1., outputBufferDacTime=1.1)
+    player._render(out, 480, timing, None)
+    assert not player.drained
+    assert player.articulation(10.03)[2] is None
+    assert player.articulation(10.105)[2] == 21
+    assert player.word_at == pytest.approx(10.1, abs=.0001)
+    assert player.articulation(10.115)[2] == 2
+    timing.outputBufferDacTime = 1.12
+    player._render(out, 480, timing, None)
+    assert player.articulation(10.125)[2] is None
+    timing.outputBufferDacTime = 1.14
+    player.push(np.full(480, .04, dtype="<f4").tobytes())
+    player._render(out, 480, timing, None)
+    assert player.articulation(10.145)[2] == 7
+    player.stop()
+    assert player.articulation(10.15) == (0., .5, None)
+
+
+def test_lips_close_even_on_loud_m_and_round_on_u():
+    motion = Motion()
+    assert motion.sample(0, speech=.9, viseme=2).jaw > .6
+    assert motion.sample(.033, speech=.9, viseme=21).jaw == 0
+    assert motion.sample(.066, speech=.7, viseme=7).spread < .2
+    assert motion.sample(.1, speech=.7, viseme=6).spread > .7
+
+
+def test_gesture_alternation_pause_and_mood():
+    from ui.rig import Gestures, Pose
+    g, p = Gestures(), Pose()
+    assert not g.sample(0, p, 0, "neutral")
+    assert g.sample(.1, p, .1, "neutral", True) == ("right_towards",)
+    assert g.sample(.4, p, .6, "neutral", True) == ("right_towards",)
+    assert p.gesture > .5
+    assert not g.sample(.8, p, 0, "neutral")
+    assert g.sample(2., p, .5, "confused") == ("left_to_face",)

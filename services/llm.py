@@ -1,5 +1,4 @@
 import json
-import os
 import threading
 from datetime import datetime
 from typing import Callable, Optional
@@ -93,13 +92,6 @@ def _load_text(path) -> str:
         return ""
 
 
-def _mtime(path) -> float:
-    try:
-        return os.path.getmtime(path)
-    except Exception:
-        return 0.0
-
-
 def _diary_path():
     from config import MEMORY_DIR
     diary_dir = MEMORY_DIR / "Дневник"
@@ -114,8 +106,6 @@ def _diary_path():
 # Relationship helpers
 # ---------------------------------------------------------------------------
 
-from config import MEMORY_DIR as _MEMORY_DIR
-_RELATIONSHIP_PATH = _MEMORY_DIR / ".relationship.json"
 
 _RELATIONSHIP_TIERS = [
     (80, "Доверие",    "Можешь говорить почти всё, тепло почти не скрываешь."),
@@ -143,7 +133,7 @@ def _relationship_tier(level: int) -> tuple[str, str]:
     return _RELATIONSHIP_TIERS[-1][1], _RELATIONSHIP_TIERS[-1][2]
 
 
-def update_relationship(event: str) -> None:
+def update_relationship(event: str, emotion: str = "neutral") -> None:
     """Обновляет уровень отношений. Thread-safe. Kuni-style с историей."""
     delta = _RELATIONSHIP_DELTAS.get(event, 0)
     if delta == 0:
@@ -156,7 +146,7 @@ def update_relationship(event: str) -> None:
             data = obsidian.update_relationship_kuni(
                 event=event,
                 delta=delta,
-                emotion_at_time="neutral",  # TODO: передавать актуальную эмоцию
+                emotion_at_time=emotion,
             )
             
             # Сохраняем в hybrid memory если включён
@@ -173,8 +163,7 @@ def update_relationship(event: str) -> None:
             except Exception as e:
                 log.debug(f"[relationship] hybrid save error: {e}")
             
-            # Сбрасываем кэш промпта
-            _prompt_cache.clear()
+
 
     threading.Thread(target=_worker, daemon=True).start()
 
@@ -194,12 +183,7 @@ def _recent_hint() -> str:
     return f"Не повторяй эти фразы: {quoted}."
 
 
-# ---------------------------------------------------------------------------
-# System prompt cache  (rebuilds only when files change)
-# ---------------------------------------------------------------------------
-
-_prompt_cache: dict = {}  # {"mtimes": tuple, "prompt": str}
-
+# Формулировки реплик
 _STYLE_RULES = """\
 Правила фраз:
 - Не начинай с названия окна, сайта или приложения.
@@ -217,13 +201,6 @@ def _build_system_prompt(
 ) -> str:
     from services import obsidian
     diary_p = _diary_path()
-    mtimes = (
-        _mtime(SOUL_PATH),
-        _mtime(MEMORY_PATH),
-        _mtime(diary_p) if diary_p else 0.0,
-        _mtime(_RELATIONSHIP_PATH),
-    )
-
     soul = _load_text(SOUL_PATH)
 
     if MEMORY_BACKEND == "lightrag":
@@ -233,7 +210,6 @@ def _build_system_prompt(
         memory = lightrag_memory.query_situational(situation, user_message)
         if not memory:
             memory = _load_text(MEMORY_PATH)  # fallback если граф пуст
-        use_cache = False
     elif MEMORY_BACKEND == "hybrid":
         # Hybrid: vector index (fast) + optional graph query
         from services.hybrid_memory import get_memory
@@ -243,14 +219,9 @@ def _build_system_prompt(
         )
         if not memory or memory.startswith("Ничего не найдено"):
             memory = _load_text(MEMORY_PATH)  # fallback
-        use_cache = False
     else:
-        # Файловый бэкенд — кэшируем по mtimes как раньше
-        cache_key = (mtimes,)
-        if _prompt_cache.get("cache_key") == cache_key:
-            return _prompt_cache["prompt"]
+        # Формат ответа, настроение и подсказки зависят от текущего запроса.
         memory = _load_text(MEMORY_PATH)
-        use_cache = True
 
     diary  = _load_text(diary_p) if diary_p else ""
     diary_section = f"---\nПоследняя запись дневника:\n{diary}\n\n" if diary else ""
@@ -367,9 +338,6 @@ def _build_system_prompt(
         f"---\n"
         f"{json_schema}"
     )
-    if use_cache:
-        _prompt_cache["cache_key"] = cache_key
-        _prompt_cache["prompt"] = prompt
     return prompt
 
 

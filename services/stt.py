@@ -55,6 +55,21 @@ def transcribe_file(audio_path: str) -> str:
         with open(tmp_wav, "rb") as f:
             b64 = base64.b64encode(f.read()).decode()
 
+        return transcribe_wav(b64)
+
+    except FileNotFoundError:
+        log.debug("[stt] ffmpeg не найден — установи ffmpeg и добавь в PATH")
+        return ""
+    except Exception as e:
+        log.debug(f"[stt] ошибка транскрипции: {e}")
+        return ""
+    finally:
+        Path(tmp_wav).unlink(missing_ok=True)
+
+
+def transcribe_wav(b64: str) -> str:
+    """Готовый WAV из микрофона не требует ffmpeg или временных файлов."""
+    try:
         resp = _client.chat.completions.create(
             model=MODEL,
             messages=[{
@@ -68,14 +83,8 @@ def transcribe_file(audio_path: str) -> str:
             temperature=0,
         )
         text = (resp.choices[0].message.content or "").strip()
-        log.debug(f"[stt] транскрипция: {text!r}")
         return text
 
-    except FileNotFoundError:
-        log.debug("[stt] ffmpeg не найден — установи ffmpeg и добавь в PATH")
+    except Exception as exc:
+        log.debug(f"[stt] Не удалось распознать речь: {type(exc).__name__}")
         return ""
-    except Exception as e:
-        log.debug(f"[stt] ошибка транскрипции: {e}")
-        return ""
-    finally:
-        Path(tmp_wav).unlink(missing_ok=True)

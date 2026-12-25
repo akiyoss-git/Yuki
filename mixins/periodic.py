@@ -54,17 +54,53 @@ class PeriodicMixin:
         self.root.after(_APP_POLL_MS, self._app_poll)
 
     def _on_music_tick(self, track) -> None:
-        if track:
-            obsidian.record_music_tick(track[0], track[1])
-            artist, title = track[0], track[1]
-            track_str = f"{artist} — {title}" if artist else title
-            if track_str != self._current_music_track:
-                self._current_music_track = track_str
-                results = self._hook_registry.fire("music", title=title, artist=artist)
-                self._music_mod_handled = any(r is True for r in results)
-        else:
+        if not track:
             self._current_music_track = ""
             self._music_mod_handled = False
+            return
+        artist, title = track
+        ticks = obsidian.record_music_tick(artist, title)
+        self.radio.observe(track, ticks)
+        name = f"{artist} — {title}" if artist else title
+        if name != self._current_music_track:
+            self._current_music_track = name
+            results = self._hook_registry.fire("music", title=title, artist=artist)
+            self._music_mod_handled = any(r is True for r in results)
+            if self.radio.enabled and not self._music_mod_handled:
+                self.root.after(0, self._radio_announce)
+
+    def _radio_announce(self, manual=False):
+        if not self._current_music_track:
+            if manual:
+                self.bubble.show("Сейчас не слышу музыки. Проверь, запущен ли трек.")
+            return
+        if self._llm_busy or self._pending_speak or self._dialogue_active:
+            return
+        now = time.monotonic()
+        if not manual and (self._away or self._sleeping or self._pomo_running
+                           or self._quiet_until > now or self._music_mod_handled
+                           or self._dialogue_sulking or self._poke_level >= 3):
+            return
+        line = self.radio.announce(now, manual)
+        if line:
+            self._show_phrase(*line)
+
+    def _toggle_radio(self):
+        self.radio.enabled = not self.radio.enabled
+        self._save_preferences()
+        if self.radio.enabled:
+            self.bubble.show("Юки в эфире! Подключусь на следующей смене трека.")
+        else:
+            self.bubble.show("Эфир закончен. Оставляю тебя с музыкой.")
+
+    def _toggle_quiet(self):
+        now = time.monotonic()
+        if self._quiet_until > now:
+            self._quiet_until = 0
+            self.bubble.show("Я снова на связи.")
+        else:
+            self._quiet_until = now + 30 * 60
+            self.bubble.show("Полчаса без моих комментариев. Если что, я тут.")
 
     def _on_music_milestone(self, artist: str, title: str, score: int) -> None:
         """Milestone просто логируется — фраза придёт сама в следующей авто-фразе."""
@@ -199,6 +235,8 @@ class PeriodicMixin:
                 self.root.after(0, lambda: self._show_phrase(
                     text, emotion or "sleepy", text2=t2, emotion2=e2,
                 ))
+            else:
+                self.root.after(0, lambda: self._show_from_context("watching_done"))
         generate_phrase("watching_done", _cb, window_title=title)
 
     def _end_play_session(self) -> None:
@@ -218,4 +256,6 @@ class PeriodicMixin:
                 self.root.after(0, lambda: self._show_phrase(
                     text, emotion or "sleepy", text2=t2, emotion2=e2,
                 ))
+            else:
+                self.root.after(0, lambda: self._show_from_context("playing_done"))
         generate_phrase("playing_done", _cb, window_title=title)

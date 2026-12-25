@@ -166,8 +166,11 @@ class DialogueMixin:
 
     def _on_dialogue_submit(self, _event) -> None:
         """Пользователь ответил."""
-        msg = self._entry_var.get().strip()
+        self._process_dialogue_text(self._entry_var.get().strip())
+
+    def _process_dialogue_text(self, msg: str, voice: bool = False) -> None:
         if not msg:
+            self._dialogue_cancel()
             return
         if self._dialogue_timeout_job:
             self.root.after_cancel(self._dialogue_timeout_job)
@@ -182,20 +185,26 @@ class DialogueMixin:
         ctx_override = self._process_message_side_effects(msg)
 
         if len(msg) > 3:
-            self._record_observation(f"Саша написал Юки: «{msg[:120]}»")
+            verb = "сказал" if voice else "написал"
+            self._record_observation(f"Саша {verb} Юки: «{msg[:120]}»")
 
         # Хук message — если мод обработал, Юки молчит
         if any(self._hook_registry.fire("message", text=msg)):
             self._llm_busy = False
             return
 
+        topic = self.continuity.context(msg)
+        self.continuity.remember(msg)
+        if topic:
+            wf["text"] += "\n" + topic
+
         # Обновляем уровень отношений
-        update_relationship("message")
+        update_relationship("message", self._current_emotion)
         msg_lower = msg.lower()
         if any(w in msg_lower for w in _PRAISE_WORDS):
-            update_relationship("praise")
+            update_relationship("praise", self._current_emotion)
         if any(w in msg_lower for w in _RUDE_WORDS):
-            update_relationship("rude")
+            update_relationship("rude", self._current_emotion)
 
         # Добавляем сообщение Саши в историю сессии
         self._dialogue_history.append({"role": "user", "content": msg})
@@ -206,7 +215,7 @@ class DialogueMixin:
 
         # Скриншот с шансом 30% — чтобы Юки могла видеть экран во время диалога
         screen = ""
-        if random.random() < SCREENSHOT_CHANCE_DIALOGUE:
+        if self.auto_vision and random.random() < SCREENSHOT_CHANCE_DIALOGUE:
             screen = screenshot.capture()
 
         def _cb(text, emotion, t2, e2):
@@ -244,7 +253,7 @@ class DialogueMixin:
 
     def _receive_voice_message(self, msg: str) -> None:
         """Голосовое сообщение от мода — обрабатывается как обычный ввод или команда."""
-        if not msg or self._llm_busy or self._sleeping:
+        if not msg or self._sleeping or self._desktop_command(msg) or self._llm_busy:
             return
 
         # Классифицируем намерение
@@ -304,66 +313,7 @@ class DialogueMixin:
             )
             return
 
-        # Если не команда — обычный диалог (включая вопросы)
-        self._llm_busy = True
-        wf = self._build_workflow_context()
-        ctx_override = self._process_message_side_effects(msg)
-
-        if len(msg) > 3:
-            self._record_observation(f"Саша сказал Юки: «{msg[:120]}»")
-
-        if any(self._hook_registry.fire("message", text=msg)):
-            self._llm_busy = False
-            return
-
-        # Обновляем уровень отношений
-        update_relationship("message")
-        msg_lower = msg.lower()
-        if any(w in msg_lower for w in _PRAISE_WORDS):
-            update_relationship("praise")
-        if any(w in msg_lower for w in _RUDE_WORDS):
-            update_relationship("rude")
-
-        self._dialogue_history.append({"role": "user", "content": msg})
-        self._dialogue_msg_count += 1
-        history_snapshot = list(self._dialogue_history[:-1])
-
-        # Скриншот с шансом 30%
-        screen = ""
-        if random.random() < SCREENSHOT_CHANCE_DIALOGUE:
-            screen = screenshot.capture()
-
-        def _cb(text, emotion, t2, e2):
-            self._llm_busy = False
-            phrase = text or "Угу."
-            em = emotion or "neutral"
-            shy = "shy" if em in SHY_EMOTIONS else "not shy"
-            self.root.after(
-                0, lambda: self._show_phrase(phrase, em, shy, text2=t2, emotion2=e2)
-            )
-            full = phrase
-            if t2:
-                full += " " + t2
-            self._dialogue_history.append(
-                {"role": "assistant", "content": full.replace("\n", " ")}
-            )
-            self._dialogue_msg_count += 1
-            self._reset_dialogue_session()
-
-        generate_phrase(
-            ctx_override or "dialogue_reply",
-            _cb,
-            user_message=msg,
-            chat_history=history_snapshot,
-            music_track=wf["track_str"],
-            window_title=wf["window_title"],
-            window_exe=wf["window_exe"],
-            window_minutes=wf["window_minutes"],
-            workflow_context=wf["text"],
-            weather=wf.get("weather", ""),
-            vault_notes=obsidian.get_recent_notes(3),
-            image_b64=screen,
-        )
+        self._process_dialogue_text(msg, voice=True)
 
     # -----------------------------------------------------------------------
     # Intent handlers
@@ -401,6 +351,7 @@ class DialogueMixin:
                 "louder":  0xAF,  # VK_VOLUME_UP
                 "quieter": 0xAE,  # VK_VOLUME_DOWN
                 "pause":   0xB3,  # VK_MEDIA_PLAY_PAUSE
+                "stop":    0xB2,  # VK_MEDIA_STOP
                 "next":    0xB0,  # VK_MEDIA_NEXT_TRACK
             }
             vk = vk_map.get(action)
@@ -453,7 +404,7 @@ class DialogueMixin:
             return
 
         if self._dialogue_active:
-            self._entry.focus_set()
+            self._dialogue_show_entry()
             return
         self._dialogue_active = True
         self._dialogue_show_entry()

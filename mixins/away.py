@@ -5,7 +5,6 @@ import time
 from datetime import datetime
 
 from services import tg_bot
-from ui import sprites
 from services.llm import generate_phrase
 from services import morning_greetings as morning_service
 from core import log
@@ -71,8 +70,12 @@ class AwayMixin:
         self._schedule_idle_tg()  # планируем следующее
 
     def _set_away(self, reason_context: str = "") -> None:
+        if self._sleep_start_job:
+            self.root.after_cancel(self._sleep_start_job)
+            self._sleep_start_job = None
         self._away       = True
         self._away_since = time.monotonic()
+        session = self._away_since
         self._schedule_tg_away_notify()
         self._schedule_idle_tg()
         if not reason_context:
@@ -83,6 +86,8 @@ class AwayMixin:
 
         def _cb(text, emotion, t2, e2):
             self._llm_busy = False
+            if session != self._away_since or not self._away:
+                return
             em  = emotion or "deadpan"
             shy = "shy" if em in SHY_EMOTIONS else "not shy"
             phrase = text if text else "Иди уже."
@@ -100,7 +105,7 @@ class AwayMixin:
                         if now >= quiet_start:
                             quiet_start += timedelta(days=1)
                     sleep_delay = int((quiet_start - now).total_seconds() * 1000)
-                self.root.after(sleep_delay, self._enter_sleep_mode)
+                self._sleep_start_job = self.root.after(sleep_delay, self._enter_sleep_mode)
 
         generate_phrase(reason_context, _cb)
 
@@ -115,9 +120,15 @@ class AwayMixin:
         if self._morning_greet_job:
             self.root.after_cancel(self._morning_greet_job)
             self._morning_greet_job = None
+        if self._sleep_start_job:
+            self.root.after_cancel(self._sleep_start_job)
+            self._sleep_start_job = None
         was_sleeping         = self._sleeping
         tg_messages          = list(self._sleeping_tg_messages)
         self._sleeping       = False
+        if was_sleeping:
+            self._current_emotion = "neutral"
+            self._broadcast({"type": "sleep_mode", "sleeping": False})
         self._sleeping_tg_messages = []
         away_minutes = 0
         if self._away_since is not None:
@@ -159,17 +170,13 @@ class AwayMixin:
 
     def _enter_sleep_mode(self) -> None:
         """Юки закрывает глаза — спрайт blink навсегда до пробуждения."""
+        self._sleep_start_job = None
+        if not self._away or self._sleeping:
+            return
         self._sleeping = True
         self._current_emotion = "blink"
-        self._current_hands   = ()
         self.bubble.hide(cancel=True)
-        photo = sprites.compose_sprite(
-            "blink", self._current_shy, (),
-            target_size=self._sprite_size if self._sprite_size else None,
-        )
-        if photo:
-            self.canvas.itemconfigure(self._sprite_item, image=photo)
-            self._current_photo = photo
+        self._broadcast({"type": "sleep_mode", "sleeping": True})
         self._schedule_sleep_wakeup()
         log.debug("[sleep] Юки уснула")
 
@@ -193,7 +200,8 @@ class AwayMixin:
         self._sleeping = False
         self._sleeping_tg_messages = []
         self._sleep_wakeup_job = None
-        self._apply_sprite(self._current_hands)
+        self._current_emotion = "neutral"
+        self._broadcast({"type": "sleep_mode", "sleeping": False})
         log.debug("[sleep] Юки проснулась")
         if self._away:
             # Сразу пишет в TG что проснулась

@@ -16,6 +16,7 @@ async def _fetch() -> Optional[tuple[str, str]]:
     try:
         from winrt.windows.media.control import (
             GlobalSystemMediaTransportControlsSessionManager as MediaManager,
+            GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status,
         )
         sessions = await MediaManager.request_async()
         all_sessions = list(sessions.get_sessions())
@@ -44,8 +45,10 @@ async def _fetch() -> Optional[tuple[str, str]]:
             f" neutral={len(neutral)} fallback={len(fallback)}"
         )
 
-        for s in (preferred or neutral or fallback):
+        for s in preferred + neutral + fallback:
             try:
+                if s.get_playback_info().playback_status != Status.PLAYING:
+                    continue
                 info = await s.try_get_media_properties_async()
                 title  = (info.title  or "").strip()
                 artist = (info.artist or "").strip()

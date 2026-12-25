@@ -21,9 +21,11 @@ class BlinkStretchMixin:
         "deadpan":   [(), ()],  # mostly no hands, rare right
     }
 
+    _POSE_ALIASES = {'confused': 'annoyed', 'crying': 'laughing', 'determined': 'angry', 'embarrassed': 'happy', 'excited': 'surprised', 'love': 'happy', 'nervous': 'smirk', 'sad': 'sleepy', 'scared': 'surprised', 'tired': 'sleepy', 'wink': 'smug'}
+
     @classmethod
     def _pick_pose(cls, emotion: str) -> tuple[str, ...]:
-        options = cls._POSE_OPTIONS.get(emotion, [()])
+        options = cls._POSE_OPTIONS.get(cls._POSE_ALIASES.get(emotion, emotion), [()])
         return random.choice(options)
 
     # kept for back-compat — not used internally anymore
@@ -53,6 +55,8 @@ class BlinkStretchMixin:
     _FADE_MS     = 25   # мс между кадрами (~300 мс итого, было ~126 мс)
 
     def _apply_sprite(self, hands: tuple[str, ...]) -> None:
+        if getattr(self, "_animator", None):
+            return
         photo = sprites.compose_sprite(self._current_emotion, self._current_shy, hands)
         if photo:
             self._sprite_size = (photo.width(), photo.height())
@@ -61,6 +65,11 @@ class BlinkStretchMixin:
 
     def _crossfade(self, new_emotion: str, new_shy: str, new_hands: tuple) -> None:
         """Плавный переход от текущего спрайта к новому."""
+        if getattr(self, "_animator", None):
+            self._current_emotion = new_emotion
+            self._current_shy = new_shy
+            self._current_hands = new_hands
+            return
         # отменяем незавершённый предыдущий переход
         if getattr(self, "_fade_job", None):
             self.root.after_cancel(self._fade_job)
@@ -70,8 +79,7 @@ class BlinkStretchMixin:
         if (new_emotion == self._current_emotion
                 and new_shy == self._current_shy
                 and new_hands == self._current_hands):
-            if not self._sprite_size:
-                self._apply_sprite(self._current_hands)
+            self._apply_sprite(self._current_hands)
             return
 
         old_rgba = sprites.compose_sprite_rgba(
@@ -112,7 +120,9 @@ class BlinkStretchMixin:
         return self._stretch_hands if self._stretching else self._current_hands
 
     def _do_blink(self, duration_ms: int = 110) -> None:
-        if not self._sprite_size or self._sleeping:
+        if getattr(self, "_animator", None):
+            return
+        if not self._sprite_size or self._sleeping or self._fade_job or self._current_emotion == "blink":
             return
         hands = self._active_hands()
         blink = sprites.compose_sprite("blink", self._current_shy, hands,
@@ -124,7 +134,11 @@ class BlinkStretchMixin:
         self.root.after(duration_ms, self._restore_sprite)
 
     def _restore_sprite(self) -> None:
+        if self._fade_job:
+            return
         hands = self._active_hands()
+        if getattr(self, "_animator", None):
+            return
         photo = sprites.compose_sprite(self._current_emotion, self._current_shy, hands)
         if photo:
             self.canvas.itemconfigure(self._sprite_item, image=photo)
@@ -135,7 +149,7 @@ class BlinkStretchMixin:
         self._blink_job = self.root.after(delay, self._idle_blink)
 
     def _idle_blink(self) -> None:
-        if not self._away:
+        if not getattr(self, "_away", False):
             self._do_blink(self._BLINK_MS)
         self._schedule_blink()
 
@@ -146,7 +160,9 @@ class BlinkStretchMixin:
         self._stretch_job = self.root.after(delay, self._do_stretch)
 
     def _do_stretch(self) -> None:
-        if self._away or self._llm_busy:
+        if (self._sleeping or self._fade_job or getattr(self, "_away", False)
+                or getattr(self, "_llm_busy", False)
+                or (getattr(self, "_life", None) and (self._life.mode or self._life.busy()))):
             self._schedule_stretch()
             return
         # выбираем комбо, отличное от текущих рук

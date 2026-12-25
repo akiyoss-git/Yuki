@@ -87,6 +87,8 @@ def _rgba_to_photo(img: Image.Image, shy_level: str = "not shy") -> ImageTk.Phot
     shy_overlay = _load_shy_overlay(shy_level, img.size)
     if shy_overlay:
         bg.paste(shy_overlay, mask=shy_overlay.split()[3])
+    # Снаружи силуэта оставляем прозрачность и на обычном холсте демо.
+    bg.putalpha(a_bin)
     return ImageTk.PhotoImage(bg)
 
 
@@ -138,6 +140,7 @@ def blend_to_photo(
     shy_overlay = _load_shy_overlay(shy_level, blended.size)
     if shy_overlay:
         bg.paste(shy_overlay, mask=shy_overlay.split()[3])
+    bg.putalpha(blended.getchannel("A").point(lambda x: 255 if x else 0))
     return ImageTk.PhotoImage(bg)
 
 

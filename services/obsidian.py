@@ -323,7 +323,7 @@ def _rewrite_music_md(db: dict) -> None:
     _MUSIC_MD.write_text("".join(lines), encoding="utf-8")
 
 
-def record_music_tick(artist: str, title: str) -> None:
+def record_music_tick(artist: str, title: str) -> int:
     try:
         db        = _load_music_db()
         key       = f"{artist}|||{title}"
@@ -338,8 +338,10 @@ def record_music_tick(artist: str, title: str) -> None:
             log.debug(f"[obsidian] {artist} — {title}: {new_score}★")
             if _milestone_cb:
                 _milestone_cb(artist, title, new_score)
+        return entry["ticks"]
     except Exception as e:
         log.debug(f"[obsidian] ошибка музыки: {e}")
+        return 0
 
 
 # ---------------------------------------------------------------------------
@@ -563,18 +565,8 @@ def save_emotion(
         if len(data["mood_streak"]) > 5:
             data["mood_streak"] = data["mood_streak"][-5:]
 
-        # Обновляем baseline на основе streak
-        if len(data["mood_streak"]) >= 3:
-            positive = {"happy", "pleased", "laughing", "smug"}
-            negative = {"angry", "annoyed"}
-            streak_set = set(data["mood_streak"][-3:])
-            
-            if streak_set.issubset(positive):
-                data["baseline"] = "happy"
-            elif streak_set.issubset(negative):
-                data["baseline"] = "annoyed"
-            else:
-                data["baseline"] = "neutral"
+        from services import mood
+        data["baseline"] = mood.baseline(mood.active(data["history"]))
 
         _save_emotions(data)
         log.debug(
@@ -604,7 +596,7 @@ def load_emotion_history(hours: int = 24) -> list[dict]:
                 ts = datetime.fromisoformat(ts_str)
                 # Если timestamp без timezone, считаем что это local time
                 if ts.tzinfo is None:
-                    ts = ts.replace(tzinfo=timezone.utc)
+                    ts = ts.astimezone(timezone.utc)
                 if ts >= cutoff:
                     recent.append(entry)
             except (ValueError, TypeError):
@@ -619,33 +611,19 @@ def load_emotion_history(hours: int = 24) -> list[dict]:
 
 def get_current_baseline() -> str:
     """Возвращает текущий baseline настроения."""
-    try:
-        data = _load_emotions()
-        return data.get("baseline", "neutral")
-    except Exception:
-        return "neutral"
+    from services import mood
+    return mood.baseline(mood.active(load_emotion_history(24)))
 
 
 def get_emotion_summary(hours: int = 12) -> str:
-    """
-    Возвращает краткую сводку эмоций для промпта.
-    Формат: "baseline=X, последние эмоции: happy(0.7), pleased(0.5)"
-    """
+    """История за заданное время и сила реакций на текущий момент."""
     try:
-        data = _load_emotions()
-        baseline = data.get("baseline", "neutral")
-        history = data.get("history", [])[-10:]  # последние 10
-
-        if not history:
-            return f"baseline={baseline}, эмоций не было"
-
-        last_emotions = []
-        for entry in history[-5:]:
-            emotion = entry.get("emotion", "neutral")
-            intensity = entry.get("intensity", 0.0)
-            last_emotions.append(f"{emotion}({intensity:.1f})")
-
-        return f"baseline={baseline}, последние: {', '.join(last_emotions)}"
+        from services import mood
+        history = load_emotion_history(hours)
+        reactions = mood.active(history)
+        tone = mood.baseline(reactions)
+        recent = ", ".join(f"{e}({v:.2f})" for e, v in reactions[-5:])
+        return f"baseline={tone}, реакций за {hours} ч: {len(history)}, активные: {recent or 'нет'}"
     except Exception as e:
         log.debug(f"[obsidian] ошибка get_emotion_summary: {e}")
         return "baseline=neutral"

@@ -252,11 +252,22 @@ VALID_EMOTIONS = {
     "pleased",
     "laughing",
     "surprised",
+    "confused",
+    "crying",
+    "determined",
+    "embarrassed",
+    "excited",
+    "love",
+    "nervous",
+    "sad",
+    "scared",
+    "tired",
+    "wink",
 }
 
 EMOTIONS_LIST = ", ".join(sorted(VALID_EMOTIONS))
 
-SHY_EMOTIONS = {"happy", "pleased", "laughing", "smug"}
+SHY_EMOTIONS = {"embarrassed", "love", "happy", "pleased", "laughing", "smug"}
 VERY_SHY_CHANCE = 0.15
 
 # ---------------------------------------------------------------------------
@@ -311,6 +322,18 @@ CONTEXT_PHRASES: dict[str, list[tuple[str, str]]] = {
         ("...что уставился.", "deadpan"),
         ("Тихо. Я думаю.", "neutral"),
         ("Fine. Whatever.", "deadpan"),
+    ],
+    "watching_done": [
+        ("Ну и как, стоящее было?", "neutral"),
+        ("Досмотрел. И что?", "deadpan"),
+        ("Как впечатления?", "sleepy"),
+        ("Хорошее хоть было?", "smug"),
+    ],
+    "playing_done": [
+        ("Наигрался?", "neutral"),
+        ("Ну как поиграл?", "smug"),
+        ("Победил? Проиграл?\nВсё равно.", "deadpan"),
+        ("Хватит, пора и поработать.", "annoyed"),
     ],
 }
 

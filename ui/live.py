@@ -1,0 +1,132 @@
+"""Единый такт лица, позы и аксессуаров. Все операции Tk выполняются в его потоке."""
+import logging
+from math import sin
+from time import monotonic
+
+from PIL import ImageTk
+
+from config import ASSETS_DIR
+from services.beat import Loopback, pulse
+
+log = logging.getLogger("yuki.live")
+
+
+class Animator:
+    def __init__(self, owner, props, demo=False):
+        from ui.rig import Rig, Motion, Gestures
+        self.rig = Rig(ASSETS_DIR / "build-a-girl")
+        self.motion = Motion()
+        self.gestures = Gestures()
+        self.last_word = -10.
+        self.owner, self.props, self.demo = owner, props, demo
+        self.audio = Loopback()
+        self.job = None
+        self.props.live = True
+        self.props.animator = self
+        self.start_time = monotonic()
+        self.next_blink = self.start_time + 2.8
+        self.pointer = None
+        self.look_until = 0.
+        self.photo = None
+        self.frames = 0
+
+    def stop(self):
+        self.audio.stop()
+        if self.job is not None:
+            self.owner.root.after_cancel(self.job)
+            self.job = None
+
+    def attention(self, now):
+        canvas = self.owner.canvas
+        point = canvas.winfo_pointerxy()
+        dx = point[0] - canvas.winfo_rootx() - self.props.x
+        dy = point[1] - canvas.winfo_rooty() - self.props.y - 159
+        if point != self.pointer:
+            self.pointer = point
+            self.look_until = now + 1.65
+        if now < self.look_until and abs(dx) < 280 and abs(dy) < 230:
+            return (max(-2.2, min(2.2, dx/69)), max(-1., min(1., dy/110)))
+
+    def frame(self, now):
+        app, props = self.owner, self.props
+        mode = props.mode
+        t = now - self.start_time
+        beat = level = 0.
+        speaking = False
+        viseme = None
+        word = False
+        spread = .5
+        if self.demo:
+            if mode == "music":
+                beat = pulse((now - props.started) % .5)
+            if getattr(app, "talking", False):
+                speaking = True
+                level = max(0., .45+.27*sin(t*24)+.26*sin(t*37)) if t%2.1 < 1.7 else 0.
+                viseme = (21, 2, 21, 1, 0, 15, 6, 14, 7, 0, 21, 8, 19, 4, 0, 0)[int(t%2.1*16/2.1)]
+                word = viseme == 21
+        else:
+            if mode == "music" and not app._backend_app.beat_off:
+                self.audio.start()
+                beat = self.audio.value(now)
+            elif not self.audio.stop_event.is_set():
+                self.audio.stop()
+            speaking = bool(app._current_speak_id)
+            if speaking:
+                level, spread, viseme = app._player.articulation(now)
+                word = app._player.word_at > self.last_word
+                self.last_word = app._player.word_at
+            else:
+                self.last_word = -10.
+        if now >= self.next_blink:
+            self.motion.blink_at = t
+            self.next_blink = now + 4.1 + 1.4*sin(t*3)
+        target = self.attention(now) if mode in (None, "music") else None
+        pose = self.motion.sample(t, mode, app._current_emotion, beat, level,
+                                  target, getattr(app, "_ptt_recording", False), spread, viseme)
+        hands = app._active_hands()
+        if speaking and not mode and not app._sleeping and not app._stretching:
+            hands = self.gestures.sample(t, pose, level, app._current_emotion, word)
+        else:
+            pose.gesture = 0.
+            if self.gestures.hand:
+                self.gestures = type(self.gestures)()
+        img = self.rig.render(t, pose, app._current_emotion, hands, app._current_shy, speaking)
+        # Новый PhotoImage гарантирует очистку прозрачных пикселей прошлого кадра.
+        self.photo = ImageTk.PhotoImage(img, master=app.root)
+        app.canvas.itemconfigure(app._sprite_item, image=self.photo)
+        app._current_photo = self.photo
+        if mode:
+            props.draw_live(now - props.started, pose, beat)
+        self.frames += 1
+
+    def tick(self):
+        self.job = None
+        now = monotonic()
+        app = self.owner
+        try:
+            if app.root.state() == "iconic":
+                self.audio.stop()
+                delay = 300
+            else:
+                self.frame(now)
+                active = self.props.mode or self.demo or getattr(app, "_current_speak_id", None)
+                delay = max(4, round((1000/30 if active else 1000/24) - (monotonic()-now)*1000))
+            self.job = app.root.after(delay, self.tick)
+        except Exception:
+            log.exception("Остановлен рендер анимации")
+            self.audio.stop()
+            self.props.live = False
+            app._animator = None
+            self.props.animator = None
+            app._apply_sprite(app._active_hands())
+            if self.props.mode:
+                self.props.start(self.props.mode)
+
+
+def attach(owner, props, demo=False):
+    try:
+        owner._animator = Animator(owner, props, demo)
+        owner._animator.tick()
+    except Exception:
+        log.exception("Не удалось запустить анимацию, используем базовый рендер")
+        owner._animator = None

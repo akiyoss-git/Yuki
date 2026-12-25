@@ -1,32 +1,20 @@
-"""
-FrontendApp — тонкий Tkinter-клиент для Yuki.
-
-Получает события от backend'а через WebSocket и рендерит UI.
-Отправляет действия пользователя (тач, клик, диалог) обратно на backend.
-
-Запуск:
-  python frontend.py ws://host:7532/ws
-
-  Или через app_combined.py (backend + frontend в одном процессе).
-
-Для Android: аналогичный клиент на нативном Android реализует тот же WS-протокол.
-"""
+"""Интерфейс Юки. Запускается через main.py в главном потоке."""
 from __future__ import annotations
 
-import ctypes
-import ctypes.wintypes
+from contextlib import ExitStack
+from client import placement
 import logging
-import queue
 import threading
 import tkinter as tk
 from typing import Optional
 
-from client.ws_client import WSClient
 from config import (
     TRANSPARENT, SPRITE_HEIGHT, WIN_BUBBLE_H,
     TOUCH_ZONE_HEAD, TOUCH_ZONE_FACE, TOUCH_ZONE_SHOULDERS, TOUCH_ZONE_CHEST,
     TOUCH_TICK_MS, DEBUG_TOUCH_ZONES,
 )
+from client.audio_player import AudioPlayer
+from client.pastimes import Pastimes, LABELS
 from ui import sprites
 from ui.bubble import SpeechBubble
 from mixins.blink_stretch import BlinkStretchMixin
@@ -34,105 +22,37 @@ from mixins.blink_stretch import BlinkStretchMixin
 log = logging.getLogger("yuki.frontend")
 
 
-# ---------------------------------------------------------------------------
-# _AudioPlayer — стримит float32 PCM в sounddevice.OutputStream
-# ---------------------------------------------------------------------------
-
-class _AudioPlayer:
-    """Принимает float32 PCM chunks и воспроизводит их в реальном времени."""
-
-    def __init__(self) -> None:
-        self._q: queue.Queue = queue.Queue(maxsize=300)
-        self._stream = None
-        self._active = False
-
-    def start(self, sample_rate: int = 24000) -> None:
-        """Запускает sounddevice.OutputStream с callback-буфером."""
-        self.stop()
-        self._active = True
-        try:
-            import sounddevice as sd
-            import numpy as np
-
-            def _cb(outdata, frames, t, status):
-                try:
-                    chunk = self._q.get_nowait()
-                    n = len(chunk)
-                    if n >= frames:
-                        outdata[:, 0] = chunk[:frames]
-                    else:
-                        outdata[:n, 0] = chunk
-                        outdata[n:, 0] = 0.0
-                except queue.Empty:
-                    outdata[:] = 0.0
-
-            self._stream = sd.OutputStream(
-                samplerate=sample_rate,
-                channels=1,
-                dtype="float32",
-                callback=_cb,
-            )
-            self._stream.start()
-        except Exception as e:
-            log.debug(f"[audio] OutputStream ошибка: {e}")
-            self._active = False
-
-    def push(self, data: bytes) -> None:
-        """Принимает float32 bytes (из WS binary frame) и кладёт в очередь."""
-        if not self._active:
-            return
-        try:
-            import numpy as np
-            chunk = np.frombuffer(data, dtype=np.float32)
-            # Делим на небольшие блоки чтобы не переполнять очередь
-            block = 2048
-            for i in range(0, len(chunk), block):
-                try:
-                    self._q.put_nowait(chunk[i:i + block])
-                except queue.Full:
-                    pass  # дропаем если отстаём
-        except Exception as e:
-            log.debug(f"[audio] push ошибка: {e}")
-
-    def stop(self) -> None:
-        """Останавливает воспроизведение и очищает буфер."""
-        self._active = False
-        if self._stream is not None:
-            try:
-                self._stream.stop()
-                self._stream.close()
-            except Exception:
-                pass
-            self._stream = None
-        # Очищаем очередь
-        while not self._q.empty():
-            try:
-                self._q.get_nowait()
-            except queue.Empty:
-                break
-
-
 class FrontendApp(BlinkStretchMixin):
     """
-    Tkinter-фронтенд Юки, управляемый через WebSocket.
+    Интерфейс Юки с прямой связью с BackendApp.
 
     Рендерит спрайт и bubble, обрабатывает мышь/тач,
     форвардит события на backend.
     """
 
-    def __init__(self, ws_url: str = "ws://localhost:7532/ws") -> None:
-        self._ws_url = ws_url
-        self._mod_touch_zones: list = []  # получаем от backend
+    def __init__(self, backend_app: Optional[Any] = None, windowed: bool = False) -> None:
+        self._backend_app = backend_app
+        self._life = None
+        self._windowed = windowed
+        self._mod_touch_zones: list = []
         self._right_click_x: int = 0
         self._right_click_y: int = 0
 
         # Tkinter setup
         self.root = tk.Tk()
         self.root.title("Yuki")
-        self.root.overrideredirect(True)
-        self.root.attributes("-topmost", True)
-        self.root.attributes("-transparentcolor", TRANSPARENT)
-        self.root.configure(bg=TRANSPARENT)
+
+        if not self._windowed:
+            # Скрываем окно на время инициализации для прозрачного режима
+            self.root.withdraw()
+            self.root.overrideredirect(False)
+            self.root.attributes("-topmost", True)
+            self.root.attributes("-transparentcolor", TRANSPARENT)
+            self.root.configure(bg=TRANSPARENT)
+        else:
+            # Обычное окно с рамкой
+            self.root.geometry("400x500") # Дефолтный размер для оконного режима
+            self.root.configure(bg="#1a1a2e") # Темный фон вместо прозрачности
 
         sw = sprites.sprite_width()
         win_w = sw + 20
@@ -205,12 +125,13 @@ class FrontendApp(BlinkStretchMixin):
         self._touch_zone_ticks: int = 0
         self._touch_tick_job: Optional[str] = None
 
-        # Позиционирование окна
-        work_area = ctypes.wintypes.RECT()
-        ctypes.windll.user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(work_area), 0)
-        x = work_area.right - total_w - 10
-        y = work_area.bottom - win_h
-        self.root.geometry(f"{total_w}x{win_h}+{x}+{y}")
+        self._drag_offset = None
+        self._overlay_size = (total_w, win_h)
+        if not self._windowed:
+            self._place_overlay(getattr(backend_app, "overlay_position", None))
+            self.canvas.bind("<Shift-Button-1>", self._begin_drag)
+            self.canvas.bind("<B1-Motion>", self._move_drag)
+            self.canvas.bind("<ButtonRelease-1>", self._end_drag)
 
         # Привязка событий
         self.canvas.bind("<Button-1>", self._on_click)
@@ -230,12 +151,12 @@ class FrontendApp(BlinkStretchMixin):
         self._set_emotion_local("neutral", "not shy")
 
         # Аудиоплеер (TTS стрим от backend)
-        self._player = _AudioPlayer()
+        self._player = AudioPlayer()
         self._current_speak_id: Optional[str] = None
 
         # PTT state
         self._ptt_recording = False
-        self._ptt_buf: list = []
+        self._ptt_resources = ExitStack()
 
         # Capability negotiation — заполняется при получении capabilities от backend
         self._active_hooks: set[str] = set()
@@ -243,18 +164,24 @@ class FrontendApp(BlinkStretchMixin):
         self._context_started = False   # context polling запускаем только один раз
 
         # Presence — активный рендерер или standby
-        self._is_active_renderer = True  # до первого capabilities считаем себя активными
+        self._is_active_renderer = True
 
-        # WS клиент
-        self._animation_started = False  # защита от дублирования при реконнекте
+        self._animation_started = False
+        self._ws = _DirectBridge(self, backend_app) if backend_app else None
+        self._life = Pastimes(self, WIN_BUBBLE_H) if backend_app else None
 
-        self._ws = WSClient(
-            ws_url,
-            on_message=self._on_ws_message_raw,
-            on_connect=self._on_ws_connected,
-            on_disconnect=self._on_ws_disconnected,
-            on_binary=self._on_ws_binary,
-        )
+        if self._life:
+            from ui.live import attach
+            attach(self, self._life.props)
+        # Финализация окна для OBS и таскбара
+        if not self._windowed:
+            self.root.deiconify()
+            self.root.update_idletasks()
+            # Убираем рамки через небольшую паузу, чтобы ОС успела добавить окно в список захвата
+            self.root.after(200, lambda: self.root.overrideredirect(True))
+        else:
+            # В оконном режиме просто обновляем и всё
+            self.root.update_idletasks()
 
     def _draw_debug_zones(self) -> None:
         zones = [TOUCH_ZONE_HEAD, TOUCH_ZONE_FACE, TOUCH_ZONE_SHOULDERS, TOUCH_ZONE_CHEST]
@@ -278,6 +205,9 @@ class FrontendApp(BlinkStretchMixin):
         msg_type = msg.get("type")
 
         if msg_type == "show_phrase":
+            if msg.get("celebrate"):
+                from ui.sparkles import celebrate
+                celebrate(self.canvas, self.win_w, WIN_BUBBLE_H, msg["celebrate"] == "close")
             self.bubble.show(msg.get("text", ""))
             emotion = msg.get("emotion", "neutral")
             shy = msg.get("shy", "not shy")
@@ -307,6 +237,8 @@ class FrontendApp(BlinkStretchMixin):
             self._handle_mic_state(msg.get("recording", False))
 
         elif msg_type == "dialogue_open":
+            if "draft" in msg:
+                self._entry_var.set(msg["draft"])
             self._show_dialogue_entry()
 
         elif msg_type == "dialogue_close":
@@ -334,27 +266,52 @@ class FrontendApp(BlinkStretchMixin):
             emotion = msg.get("emotion", "neutral")
             shy = msg.get("shy", "not shy")
             text = msg.get("text", "")
+            if self._current_speak_id:
+                self._ws.send({"type": "speak_end", "speak_id": self._current_speak_id})
             self._current_speak_id = speak_id
-            self._player.stop()
             self._player.start(sample_rate)
             if text:
                 self.bubble.show(text)
             self._set_emotion_local(emotion, shy)
 
+        elif msg_type == "voice_cues":
+            if self._current_speak_id == msg.get("speak_id"):
+                self._player.set_cues(msg["cues"])
+
+        elif msg_type == "voice_word":
+            if self._current_speak_id == msg.get("speak_id"):
+                from time import monotonic
+                self._player.word_at = monotonic()
+
         elif msg_type == "speak_end":
             speak_id = msg.get("speak_id", "")
             if speak_id and speak_id == self._current_speak_id:
-                # Ждём немного чтобы буфер доиграл, затем сообщаем backend
-                def _ack():
-                    self._ws.send({"type": "speak_end", "speak_id": speak_id})
-                self.root.after(300, _ack)
+                # Не блокируем Tk, пока звуковая карта дочитывает буфер.
+                import time
+                deadline = time.monotonic() + 60
+
+                def finish():
+                    if self._current_speak_id != speak_id:
+                        return
+                    if not self._player.drained and time.monotonic() < deadline:
+                        self.root.after(40, finish)
+                        return
+                    self.root.after(220, acknowledge)
+
+                def acknowledge():
+                    if self._current_speak_id == speak_id:
+                        self._current_speak_id = None
+                        self._player.stop()
+                        self._ws.send({"type": "speak_end", "speak_id": speak_id})
+
+                finish()
 
         elif msg_type == "speak_cancel":
-            self._player.stop()
             if self._current_speak_id:
                 sid = self._current_speak_id
                 self._ws.send({"type": "speak_end", "speak_id": sid})
-            self._current_speak_id = None
+                self._current_speak_id = None
+            self._player.stop()
 
         elif msg_type == "capabilities":
             self._apply_capabilities(msg.get("hooks", []))
@@ -379,10 +336,8 @@ class FrontendApp(BlinkStretchMixin):
     def _handle_state_sync(self, msg: dict) -> None:
         emotion = msg.get("emotion", "neutral")
         shy = msg.get("shy", "not shy")
+        self._sleeping = msg.get("sleeping", False)
         self._set_emotion_local(emotion, shy)
-
-        sleeping = msg.get("sleeping", False)
-        self._handle_sleep_mode(sleeping)
 
         pomo_running = msg.get("pomo_running", False)
         if not pomo_running:
@@ -402,12 +357,14 @@ class FrontendApp(BlinkStretchMixin):
     def _handle_sleep_mode(self, sleeping: bool) -> None:
         self._sleeping = sleeping
         if sleeping:
-            self._set_emotion_local("sleepy", "not shy")
+            self._set_emotion_local("blink", "not shy")
         else:
             self._set_emotion_local("neutral", "not shy")
 
     def _handle_mic_state(self, recording: bool) -> None:
         """Показывает/скрывает индикатор записи микрофона."""
+        if recording and self._life:
+            self._life.interrupt()
         state = "normal" if recording else "hidden"
         self.canvas.itemconfigure(self._mic_dot, state=state)
         self.canvas.itemconfigure(self._mic_label, state=state)
@@ -420,13 +377,28 @@ class FrontendApp(BlinkStretchMixin):
 
     def _set_emotion_local(self, emotion: str, shy_level: str) -> None:
         """Устанавливает эмоцию локально (рендерит спрайт)."""
-        new_hands = self._pick_pose(emotion)
-        if not self._stretching:
-            self._crossfade(emotion, shy_level, new_hands)
-        else:
-            self._current_emotion = emotion
-            self._current_shy = shy_level
-            self._current_hands = new_hands
+        if self._life:
+            self._life.interrupt(restore=False)
+        if self._stretching:
+            self.root.after_cancel(self._stretch_job)
+            self._stretching = False
+            self._schedule_stretch()
+        if self._sleeping:
+            emotion, shy_level = "blink", "not shy"
+        self._crossfade(emotion, shy_level, self._pick_pose(emotion))
+
+    def _toggle_beat(self):
+        backend = self._backend_app
+        backend.beat_off = not backend.beat_off
+        if backend.beat_off and self._animator:
+            self._animator.audio.stop()
+        backend._save_preferences()
+
+    def _toggle_pastimes(self):
+        backend = self._backend_app
+        backend.pastimes_off = not backend.pastimes_off
+        self._life.interrupt()
+        backend._save_preferences()
 
     # ── Menu ───────────────────────────────────────────────────────────────────
 
@@ -434,13 +406,27 @@ class FrontendApp(BlinkStretchMixin):
         """Создаёт и показывает tk.Menu из полученного списка items."""
         menu = tk.Menu(self.root, tearoff=0)
 
-        # Пункт "Позвать Юки" — всегда виден; в standby это основное действие
-        if self._is_active_renderer:
-            menu.add_command(label="📍 Юки здесь (активна)", state="disabled")
-        else:
-            menu.add_command(label="📍 Позвать Юки сюда", command=self._send_summon)
-        menu.add_separator()
+        if not self._windowed:
+            menu.add_command(label="↘ Вернуть в угол", command=self._reset_position)
+            menu.add_command(label="Перемещение · Shift + ЛКМ", state="disabled")
+            menu.add_separator()
 
+        if self._life:
+            activities = tk.Menu(menu, tearoff=0)
+            for key, label in LABELS.items():
+                activities.add_command(label=label, command=lambda mode=key: self._life.preview(mode),
+                                       state="disabled" if self._sleeping or self._life.busy() else "normal")
+            activities.add_separator()
+            if self._animator:
+                label = "Включить кивки под системный звук" if self._backend_app.beat_off else "Отключить кивки под системный звук"
+                activities.add_command(label=label, command=self._toggle_beat)
+                if self._life.mode == "music":
+                    activities.add_command(label="Ритм · " + self._animator.audio.status, state="disabled")
+            activities.add_command(label="Закончить занятие", command=self._life.interrupt,
+                                   state="normal" if self._life.mode and not self._sleeping else "disabled")
+            activities.add_command(label="Включить самостоятельные занятия" if self._backend_app.pastimes_off
+                                   else "Отключить самостоятельные занятия", command=self._toggle_pastimes)
+            menu.add_cascade(label="Чем заняться?", menu=activities)
         for item in items:
             if item.get("type") == "separator":
                 menu.add_separator()
@@ -462,7 +448,40 @@ class FrontendApp(BlinkStretchMixin):
 
     # ── Mouse / touch events ───────────────────────────────────────────────────
 
+    def _place_overlay(self, xy=None, pointer=None):
+        area = placement.work_area(pointer or xy)
+        x, y = placement.place(xy, self._overlay_size, area)
+        w, h = self._overlay_size
+        self.root.geometry(f"{w}x{h}+{x}+{y}")
+        return x, y
+
+    def _begin_drag(self, event):
+        self._life.interrupt()
+        self._cancel_touch()
+        self._drag_offset = event.x_root - self.root.winfo_x(), event.y_root - self.root.winfo_y()
+        self.canvas.configure(cursor="fleur")
+        return "break"
+
+    def _move_drag(self, event):
+        if self._drag_offset is None:
+            return
+        dx, dy = self._drag_offset
+        return self._place_overlay((event.x_root - dx, event.y_root - dy), (event.x_root, event.y_root))
+
+    def _end_drag(self, event):
+        if self._drag_offset is None:
+            return
+        position = self._move_drag(event)
+        self._drag_offset = None
+        self.canvas.configure(cursor="")
+        self._ws.send({"type": "save_position", "position": position})
+
+    def _reset_position(self):
+        self._place_overlay()
+        self._ws.send({"type": "save_position", "position": None})
+
     def _on_click(self, event: tk.Event) -> None:
+        self._life.interrupt()
         if self._dialogue_active:
             return
         self._ws.send({"type": "click"})
@@ -482,6 +501,8 @@ class FrontendApp(BlinkStretchMixin):
         self._cancel_touch()
 
     def _on_mouse_motion(self, event: tk.Event) -> None:
+        if self._drag_offset is not None:
+            return
         y = event.y - WIN_BUBBLE_H
         zone = self._detect_zone(y)
         if zone != self._touch_zone:
@@ -524,6 +545,7 @@ class FrontendApp(BlinkStretchMixin):
     # ── Dialogue ───────────────────────────────────────────────────────────────
 
     def _show_dialogue_entry(self) -> None:
+        self._life.interrupt()
         self._dialogue_active = True
         x = 10
         y = WIN_BUBBLE_H - 30
@@ -537,8 +559,10 @@ class FrontendApp(BlinkStretchMixin):
 
     def _on_dialogue_submit(self, _event=None) -> None:
         text = self._entry_var.get().strip()
-        if text:
-            self._ws.send({"type": "dialogue_submit", "text": text})
+        if not text:
+            self._on_dialogue_cancel()
+            return
+        self._ws.send({"type": "dialogue_submit", "text": text})
         self._hide_dialogue_entry()
 
     def _on_dialogue_cancel(self) -> None:
@@ -549,14 +573,20 @@ class FrontendApp(BlinkStretchMixin):
 
     def _on_ws_binary(self, data: bytes) -> None:
         """Принимаем PCM-чанк в фоновом потоке — кладём в плеер (thread-safe)."""
-        self._player.push(data)
+        self.root.after(0, self._player.push, data)
 
     # ── Presence (summon / standby) ───────────────────────────────────────────
 
     def _enter_standby(self) -> None:
         """Юку позвали на другой клиент — уходим в standby: сворачиваем, глушим аудио."""
         log.debug("[frontend] dismissed → standby")
+        self._life.interrupt()
         self._is_active_renderer = False
+        # Если была активная речь — отправляем подтверждение
+        if self._current_speak_id:
+            sid = self._current_speak_id
+            self._ws.send({"type": "speak_end", "speak_id": sid})
+            self._current_speak_id = None
         self._player.stop()
         self.bubble.hide()
         self.root.iconify()  # свернуть в таскбар (не убивать процесс)
@@ -599,13 +629,17 @@ class FrontendApp(BlinkStretchMixin):
         # blink + stretch запускаем только один раз (не дублируем при реконнекте)
         if not self._animation_started:
             self._animation_started = True
-            self.root.after(3000, self._schedule_blink)
+            self._life.start()
+            if not self._animator:
+                self.root.after(3000, self._schedule_blink)
             self.root.after(10_000, self._schedule_stretch)
             # PTT и context_update стартуют в _apply_capabilities после получения capabilities
 
     def _on_ws_disconnected(self) -> None:
         log.debug("[frontend] отключён от backend — ожидание реконнекта")
-        # Останавливаем плеер при разрыве
+        # Очищаем состояние при разрыве
+        if self._current_speak_id:
+            self._current_speak_id = None
         self._player.stop()
 
     # ── PTT (push-to-talk) ────────────────────────────────────────────────────
@@ -619,7 +653,6 @@ class FrontendApp(BlinkStretchMixin):
 
             _RATE = 16000
             _buf: list = []
-            _stream_ref: list = [None]
 
             def _sd_callback(indata, frames, t, status):
                 if self._ptt_recording:
@@ -629,8 +662,8 @@ class FrontendApp(BlinkStretchMixin):
                 samplerate=_RATE, channels=1,
                 dtype="float32", callback=_sd_callback,
             )
+            self._ptt_resources.callback(stream.close)
             stream.start()
-            _stream_ref[0] = stream
 
             def _on_press(e):
                 if keyboard.is_pressed("ctrl") and not self._ptt_recording:
@@ -653,11 +686,25 @@ class FrontendApp(BlinkStretchMixin):
                             daemon=True,
                         ).start()
 
-            keyboard.on_press_key("space", _on_press, suppress=False)
-            keyboard.on_release_key("space", _on_release, suppress=False)
+            def _on_space(event):
+                if event.event_type == keyboard.KEY_DOWN:
+                    _on_press(event)
+                elif event.event_type == keyboard.KEY_UP:
+                    _on_release(event)
+
+            self._ptt_resources.callback(keyboard.hook_key("space", _on_space, suppress=False))
             log.debug("[frontend] PTT инициализирован (Ctrl+Space)")
         except Exception as e:
+            self._stop_ptt()
             log.debug(f"[frontend] PTT недоступен: {e}")
+
+    def _stop_ptt(self) -> None:
+        self._ptt_recording = False
+        self._ptt_started = False
+        try:
+            self._ptt_resources.close()
+        except Exception as exc:
+            log.debug(f"[frontend] Ошибка отключения микрофона: {exc}")
 
     def _send_ptt_audio(self, frames: list, rate: int) -> None:
         """Упаковывает записанные фреймы в WAV и шлёт на backend."""
@@ -681,8 +728,7 @@ class FrontendApp(BlinkStretchMixin):
                 wf.writeframes(audio.tobytes())
 
             wav_b64 = base64.b64encode(buf.getvalue()).decode()
-            chunk_sec = 0.08
-            dur = round(len(frames) * chunk_sec, 2)
+            dur = round(len(audio) / rate, 2)
             self._ws.send({"type": "audio_ptt", "wav_b64": wav_b64, "duration_sec": dur})
             log.debug(f"[frontend] PTT отправлено: {dur}s, rms={rms:.4f}")
         except Exception as e:
@@ -715,12 +761,198 @@ class FrontendApp(BlinkStretchMixin):
     # ── Run ────────────────────────────────────────────────────────────────────
 
     def run(self) -> None:
-        self._ws.start()
-        self.root.mainloop()
-        self._ws.stop()
+        if self._ws:
+            self._ws.start()
+        try:
+            self.root.mainloop()
+        finally:
+            self._stop_ptt()
+            self._player.stop()
+            if self._ws:
+                self._ws.stop()
 
 
-def run_frontend(ws_url: str = "ws://localhost:7532/ws") -> None:
+class _DirectBridge:
+    """Мост для прямой связи Frontend <-> Backend без WebSocket."""
+
+    def __init__(self, frontend: FrontendApp, backend: Any) -> None:
+        self.frontend = frontend
+        self.backend = backend
+
+    def start(self) -> None:
+        # Привязываем коллбеки бэкенда к фронтенду
+        self.backend.on_message = self.frontend._on_ws_message_raw
+        self.backend.on_binary = self.frontend._on_ws_binary
+        # Имитируем подключение
+        self.frontend._on_ws_connected()
+        # Синхронизируем начальное состояние
+        state = {
+            "type": "state_sync",
+            "away": getattr(self.backend, "_away", False),
+            "sleeping": getattr(self.backend, "_sleeping", False),
+            "pomo_running": getattr(self.backend, "_pomo_running", False),
+            "pomo_phase": getattr(self.backend, "_pomo_phase", "idle"),
+            "pomo_remaining": getattr(self.backend, "_pomo_remaining", 0),
+            "emotion": getattr(self.backend, "_current_emotion", "neutral"),
+            "shy": getattr(self.backend, "_current_shy", "not shy"),
+        }
+        self.frontend._on_ws_message_raw(state)
+        # Отправляем зоны касания
+        zones = getattr(self.backend, "_mod_touch_zones", [])
+        if zones:
+            self.frontend._on_ws_message_raw({
+                "type": "touch_zones",
+                "zones": [
+                    {"id": i, "y_start": y_start, "y_end": y_end}
+                    for i, (y_start, y_end, _) in enumerate(zones)
+                ]
+            })
+        # Отправляем capabilities
+        self.frontend._on_ws_message_raw({
+            "type": "capabilities",
+            "hooks": self.backend.get_frontend_capabilities()
+        })
+
+    def stop(self) -> None:
+        try:
+            if self.frontend._animator:
+                self.frontend._animator.stop()
+            self.frontend._life.close()
+        except tk.TclError:
+            pass  # Tk уже закрыл окно
+        self.backend.on_message = None
+        self.backend.on_binary = None
+
+    def send(self, msg: dict) -> None:
+        """Отправляет сообщение от фронтенда бэкенду."""
+        msg_type = msg.get("type")
+        log.debug(f"[bridge] отправка: {msg_type}")
+
+        if msg_type == "save_position":
+            self.backend.overlay_position = msg["position"]
+            self.backend._save_preferences()
+        elif msg_type == "click":
+            self.backend._on_click_from_ws()
+        elif msg_type == "right_click":
+            # Имитируем сбор меню
+            from core.mods_loader import FakeMenu
+            fake_menu = FakeMenu()
+            # Встроенные пункты (упрощённо)
+            import time
+            quiet = self.backend._quiet_until > time.monotonic()
+            from ui.vision import preview
+            from ui import journal, topics, projects
+            built_in = [
+                {"label": "💬 Написать Юки", "action_id": "_chat"},
+                {"label": "🔊 Включить голос" if self.backend.muted else "🔇 Только текст",
+                 "action_id": "_voice"},
+                {"label": "🌸 Мой день и эмоции", "action_id": "_journal"},
+                {"label": "✦ Дневник проектов", "action_id": "_projects"},
+                {"label": "📖 О чём мы говорили", "action_id": "_topics"},
+                {"label": "👁 Показать область экрана…", "action_id": "_vision"},
+                {"label": "Отключить автоснимки беседы" if self.backend.auto_vision
+                 else "Включить автоснимки беседы", "action_id": "_auto_vision"},
+                {"label": "📻 Выключить эфир" if self.backend.radio.enabled else "📻 Включить Юки Radio",
+                 "action_id": "_radio"},
+                {"label": "🎧 Что играет?", "action_id": "_track"},
+                {"label": "💬 Вернуть реплики" if quiet else "🤫 Пауза реплик на 30 минут",
+                 "action_id": "_quiet"},
+                {"type": "separator"},
+                {"label": "💤 Отошёл / Вернулся", "action_id": "_builtin_away_toggle"},
+                *self._pomo_menu(),
+                {"type": "separator"},
+                {"label": "🔧 Менеджер модов", "action_id": "_builtin_mods_manager"},
+            ]
+            self._menu_callbacks = {
+                "_voice": self.backend._toggle_voice,
+                "_chat": self.backend._open_user_dialogue,
+                "_journal": lambda: journal.show(self.frontend.root),
+                "_projects": lambda: projects.show(self.frontend.root, self.backend),
+                "_topics": lambda: topics.show(self.frontend.root, self.backend),
+                "_exit": self.frontend.root.destroy,
+                "_vision": lambda: self.frontend.root.after(
+                    250, lambda: preview(self.frontend.root, self.backend._vision_comment)),
+                "_auto_vision": self.backend._toggle_vision,
+                "_radio": self.backend._toggle_radio,
+                "_track": lambda: self.backend._radio_announce(manual=True),
+                "_quiet": self.backend._toggle_quiet,
+                "_builtin_away_toggle": lambda: self._builtin_action("_builtin_away_toggle"),
+                "_custom_pomo": self._custom_pomo,
+                "_builtin_pomo_start": lambda: self._builtin_action("_builtin_pomo_start"),
+                "_builtin_pomo_pause": lambda: self._builtin_action("_builtin_pomo_pause"),
+                "_builtin_pomo_stop": lambda: self._builtin_action("_builtin_pomo_stop"),
+                "_builtin_mods_manager": lambda: self.backend.open_mods_manager(),
+            }
+            hook_registry = getattr(self.backend, "_hook_registry", None)
+            if hook_registry:
+                hook_registry.fire("right_click_menu", menu=fake_menu)
+                self._menu_callbacks.update(fake_menu.get_callbacks())
+
+            items = built_in + fake_menu.get_items() + [
+                {"type": "separator"}, {"label": "Закрыть Юки", "action_id": "_exit"},
+            ]
+            self.frontend._on_ws_message_raw({"type": "menu_items", "items": items})
+        elif msg_type == "menu_action":
+            action_id = msg.get("action_id")
+            cb = getattr(self, "_menu_callbacks", {}).get(action_id)
+            if cb:
+                cb()
+        elif msg_type == "touch":
+            self.backend._trigger_touch_from_ws(msg.get("zone", ""), msg.get("ticks", 1))
+        elif msg_type == "dialogue_submit":
+            self.backend._on_dialogue_submit_text(msg.get("text", ""))
+        elif msg_type == "dialogue_cancel":
+            if hasattr(self.backend, "_dialogue_cancel"):
+                self.backend._dialogue_cancel()
+        elif msg_type == "speak_end":
+            sid = msg.get("speak_id")
+            self.backend.root.after(0, lambda: self.backend._on_speak_end(sid))
+        elif msg_type == "audio_ptt":
+            self.backend._on_audio_ptt(msg.get("wav_b64"), msg.get("duration_sec", 0))
+        elif msg_type == "context_update":
+            self.backend._on_context_update(msg.get("title"), msg.get("exe"), msg.get("minutes", 0))
+        elif msg_type == "hover_enter":
+            self.backend._on_hover_enter_from_ws()
+        elif msg_type == "hover_leave":
+            self.backend._on_hover_leave_from_ws()
+        elif msg_type == "summon":
+            pass # В монолите не нужно
+
+    def _pomo_menu(self):
+        if not self.backend._pomo_running:
+            return [
+                {"label": "🍅 Помодоро · 25 мин", "action_id": "_builtin_pomo_start"},
+                {"label": "Свой интервал…", "action_id": "_custom_pomo"},
+            ]
+        items = []
+        if self.backend._pomo_remaining:
+            label = "▶ Продолжить" if self.backend._pomo_paused else "⏸ Пауза"
+            items.append({"label": label, "action_id": "_builtin_pomo_pause"})
+        items.append({"label": "⏹ Завершить помодоро", "action_id": "_builtin_pomo_stop"})
+        return items
+
+    def _custom_pomo(self):
+        from tkinter.simpledialog import askinteger
+        minutes = askinteger("Юки · Помодоро", "Сколько минут работаем до перерыва?",
+                             parent=self.frontend.root, initialvalue=25, minvalue=1, maxvalue=180)
+        if minutes:
+            self.backend._start_pomo(minutes)
+
+    def _builtin_action(self, action_id: str) -> None:
+        if action_id == "_builtin_away_toggle":
+            if getattr(self.backend, "_away", False):
+                self.backend._set_back()
+            else:
+                self.backend._set_away("menu")
+        elif action_id == "_builtin_pomo_start":
+            self.backend._start_pomo()
+        elif action_id == "_builtin_pomo_pause":
+            self.backend._pomo_pause_toggle()
+        elif action_id == "_builtin_pomo_stop":
+            self.backend._pomo_stop()
+
+
+def run_frontend(backend_app: Optional[Any] = None, windowed: bool = False) -> None:
     """Entry point для запуска фронтенда."""
-    app = FrontendApp(ws_url=ws_url)
+    app = FrontendApp(backend_app=backend_app, windowed=windowed)
     app.run()

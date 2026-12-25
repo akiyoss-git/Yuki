@@ -105,26 +105,19 @@ class CanvasProxy:
 # ---------------------------------------------------------------------------
 
 class BubbleProxy:
-    """Транслирует bubble события в WebSocket вместо рисования."""
+    """Транслирует bubble события напрямую во фронтенд."""
 
-    def __init__(self, ws_hub: Any) -> None:
-        self._ws = ws_hub  # WSConnectionManager или None
+    def __init__(self, app: "BackendApp") -> None:
+        self._app = app
 
     def show(self, text: str) -> None:
-        self._broadcast({"type": "show_phrase", "text": text, "emotion": "neutral", "shy": "not shy"})
+        self._app._broadcast({"type": "show_phrase", "text": text, "emotion": "neutral", "shy": "not shy"})
 
     def hide(self, cancel: bool = False) -> None:
-        self._broadcast({"type": "bubble_hide"})
+        self._app._broadcast({"type": "bubble_hide"})
 
     def cancel_hide(self) -> None:
-        pass  # нет таймера скрытия на backend
-
-    def _broadcast(self, msg: dict) -> None:
-        if self._ws:
-            try:
-                self._ws.broadcast_sync(msg)
-            except Exception:
-                pass
+        pass
 
 
 # ---------------------------------------------------------------------------
@@ -144,14 +137,16 @@ class BackendApp(
 ):
     """Юки без Tkinter. Все UI-операции либо игнорируются, либо идут через WS."""
 
-    def __init__(self, ws_hub: Any = None) -> None:
+    def __init__(self, on_message: Optional[Callable[[dict], None]] = None,
+                 on_binary: Optional[Callable[[bytes], None]] = None) -> None:
         global _app_instance
         _app_instance = self
 
-        self._ws_hub = ws_hub
+        self.on_message = on_message
+        self.on_binary = on_binary
 
         # Аудио-стриминг к фронтенду
-        self._frontend_context: dict = {}          # кэш от context_update
+        self._frontend_context: dict = {}
         self._pending_speak: dict[str, tuple] = {}   # speak_id → (on_done, timeout_job)
         self._pending_speak_lock = threading.Lock()
         self._speak_counter = 0
@@ -166,8 +161,8 @@ class BackendApp(
         # canvas = CanvasProxy — все self.canvas.* no-op
         self.canvas = CanvasProxy()
 
-        # bubble = BubbleProxy — транслирует в WS
-        self.bubble = BubbleProxy(ws_hub)
+        # bubble = BubbleProxy — транслирует напрямую
+        self.bubble = BubbleProxy(self)
 
         # win_w нужен для обратной совместимости с некоторыми миксинами
         self.win_w = 370
@@ -176,6 +171,7 @@ class BackendApp(
 
         _saved_mood = obsidian.load_mood()
         self._current_emotion = _saved_mood
+        self.last_expression = (_saved_mood, 0.0)
         self._current_shy = "not shy"
 
         # blink / stretch state — не используются, но поля нужны для миксинов
@@ -190,6 +186,7 @@ class BackendApp(
         self._llm_busy = False
         self._emotion_job: Optional[str] = None
 
+        self._pomo_generation = 0
         self._pomo_running = False
         self._pomo_phase = "idle"
         self._pomo_remaining = 0
@@ -211,6 +208,7 @@ class BackendApp(
         self._away = False
         self._sleeping = False
         self._sleeping_tg_messages: list = []
+        self._sleep_start_job = None
         self._sleep_wakeup_job: Optional[str] = None
         self._morning_greet_job: Optional[str] = None
         self._idle_tg_job: Optional[str] = None
@@ -253,7 +251,6 @@ class BackendApp(
         obsidian.set_milestone_callback(self._on_music_milestone)
         self._check_relationship_absence()
 
-        music.start_polling(self.root, on_tick=self._on_music_tick)
         weather.start_polling(self.root, city=WEATHER_CITY)
 
         self.root.after(3000, self._load_pending_reminders)
@@ -274,9 +271,25 @@ class BackendApp(
 
         # YMP
         self.ymp_init()
+        from services.radio import Radio
+        from services import preferences
+        from config import MEMORY_DIR
+        from services.continuity import Continuity
+        self.continuity = Continuity(MEMORY_DIR / ".topics.json")
+        self._prefs_path = MEMORY_DIR / ".desktop.json"
+        prefs = preferences.load(self._prefs_path)
+        self.radio = Radio(enabled=prefs["radio"])
+        self.auto_vision = prefs["auto_vision"]
+        self.beat_off = prefs.get("beat_off", False)
+        self.pastimes_off = prefs.get("pastimes_off", False)
+        self.muted = prefs["muted"]
+        self.overlay_position = prefs.get("position")
+        self._quiet_until = 0.0
+        music.start_polling(self.root, on_tick=self._on_music_tick)
 
         self.root.after(2000, lambda: self._hook_registry.fire("startup"))
 
+        self.root.after(600_000, self._check_topics)
         self._schedule_phrase()
         self.root.after(1500, self._startup_greeting)
         self.root.after(15_000, self._start_watch_polling)
@@ -318,17 +331,23 @@ class BackendApp(
             shy = "very shy"
 
         self._set_emotion(emotion, shy)
+        from time import monotonic
+        self.last_expression = (emotion, monotonic())
         self._save_emotion_tracking(text, emotion)
+        self._phrase_generation = generation = getattr(self, "_phrase_generation", 0) + 1
 
         def _on_tts_done():
+            if generation != self._phrase_generation:
+                return
             self._cancel_emotion_reset()
             if text2 and emotion2:
                 shy2 = "shy" if emotion2 in SHY_EMOTIONS else "not shy"
                 self._set_emotion(emotion2, shy2)
-                self._ws_broadcast({"type": "show_phrase2", "text2": text2, "emotion2": emotion2})
+                self._save_emotion_tracking(text2, emotion2)
                 self._speak_via_ws(
                     text2, emotion2, shy2,
-                    on_done=lambda: self.root.after(0, lambda: self._set_emotion("neutral", "not shy")),
+                    on_done=lambda: self.root.after(0, lambda: self._set_emotion("neutral", "not shy")
+                                                    if generation == self._phrase_generation else None),
                 )
             else:
                 self._set_emotion("neutral", "not shy")
@@ -338,11 +357,16 @@ class BackendApp(
 
     def _speak_via_ws(self, text: str, emotion: str, shy: str = "not shy",
                       on_done: Optional[Callable] = None) -> None:
-        """Стримит TTS аудио на frontend через WS binary frames."""
+        """Стримит TTS аудио на frontend."""
+        if self.muted:
+            self._broadcast({"type": "show_phrase", "text": text, "emotion": emotion, "shy": shy})
+            if on_done:
+                self.root.after(min(8500, max(2400, len(text) * 65)), on_done)
+            return
         from services import tts_client
 
-        # Нет подключённого фронтенда — on_done сразу через небольшую паузу
-        if not self._ws_hub or self._ws_hub.connected_count == 0:
+        # Если нет обработчика (сообщение или бинарка), то on_done сразу
+        if not self.on_message or not self.on_binary:
             if on_done:
                 self.root.after(200, on_done)
             return
@@ -374,13 +398,23 @@ class BackendApp(
         # Стримим PCM chunks в отдельном потоке
         def _stream():
             def on_chunk(chunk: bytes):
-                if self._ws_hub:
-                    self._ws_hub.broadcast_binary_sync(chunk)
+                if self.on_binary and speak_id == str(self._speak_counter):
+                    try:
+                        self.on_binary(chunk)
+                    except Exception:
+                        pass
 
             def on_stream_done():
-                self._ws_broadcast({"type": "speak_end", "speak_id": speak_id})
+                self._broadcast({"type": "speak_end", "speak_id": speak_id})
 
-            tts_client.speak_stream_ws(text, emotion, on_chunk=on_chunk, on_done=on_stream_done)
+            def on_word():
+                self._broadcast({"type": "voice_word", "speak_id": speak_id})
+
+            def on_cues(cues):
+                self._broadcast({"type": "voice_cues", "speak_id": speak_id, "cues": cues})
+
+            tts_client.speak_stream_ws(text, emotion, on_chunk=on_chunk, on_done=on_stream_done,
+                                       on_word=on_word, on_cues=on_cues)
 
         threading.Thread(target=_stream, daemon=True).start()
 
@@ -408,12 +442,15 @@ class BackendApp(
         self._ws_broadcast({"type": "balance_update", "value": balance_rub})
 
     def _ws_broadcast(self, msg: dict) -> None:
-        """Рассылает WS событие всем подключённым фронтендам."""
-        if self._ws_hub:
+        self._broadcast(msg)
+
+    def _broadcast(self, msg: dict) -> None:
+        """Рассылает событие фронтенду."""
+        if self.on_message:
             try:
-                self._ws_hub.broadcast_sync(msg)
-            except Exception:
-                pass
+                self.on_message(msg)
+            except Exception as e:
+                log.debug(f"[backend] broadcast error: {e}")
 
     def get_state_sync(self) -> dict:
         """Возвращает dict для state_sync WS события."""
@@ -429,14 +466,9 @@ class BackendApp(
         }
 
     def _broadcast_capabilities(self) -> None:
-        """Пересчитывает и рассылает capabilities всем подключённым фронтендам.
-
-        Вызывается после загрузки/перезагрузки модов — чтобы фронтенд
-        активировал нужные каналы (hover, ptt и т.д.) без реконнекта.
-        """
-        from server.app import _build_capabilities
-        msg = _build_capabilities(self)
-        self._ws_broadcast(msg)
+        """Рассылает capabilities фронтенду."""
+        hooks = self.get_frontend_capabilities()
+        self._broadcast({"type": "capabilities", "hooks": hooks})
 
     def get_frontend_capabilities(self) -> list[str]:
         """Возвращает список событий которые frontend должен слать бэкенду.
@@ -528,33 +560,14 @@ class BackendApp(
     def _on_audio_ptt(self, wav_b64: str, duration_sec: float) -> None:
         """Frontend прислал PTT-аудио — транскрибируем через STT и обрабатываем."""
         def _transcribe():
-            import base64
-            import tempfile
-            from pathlib import Path
             from services import stt
-            tmp = tempfile.mktemp(suffix=".wav")
-            try:
-                Path(tmp).write_bytes(base64.b64decode(wav_b64))
-                text = stt.transcribe_file(tmp)
-                if text:
-                    log.debug(f"[backend] PTT распознано: {text!r}")
-                    self.root.after(0, lambda: self._receive_voice_message(text))
-                else:
-                    log.debug("[backend] PTT — пустой результат STT")
-            except Exception as e:
-                log.debug(f"[backend] PTT STT ошибка: {e}")
-            finally:
-                Path(tmp).unlink(missing_ok=True)
+            text = stt.transcribe_wav(wav_b64)
+            if text:
+                self.root.after(0, lambda: self._receive_voice_message(text))
+            else:
+                self.root.after(0, lambda: self.bubble.show("Не расслышала. Повторишь?"))
 
         threading.Thread(target=_transcribe, daemon=True).start()
-
-    def _receive_voice_message(self, text: str) -> None:
-        """Обрабатывает транскрибированное голосовое сообщение как диалог."""
-        handler = getattr(self, "_process_dialogue_text", None)
-        if handler:
-            handler(text)
-        else:
-            self._on_dialogue_submit_text(text)
 
     def _on_context_update(self, title: str, exe: str, minutes: int) -> None:
         """Кэшируем контекст активного окна от frontend."""
@@ -570,29 +583,94 @@ class BackendApp(
         pass
 
     def _on_dialogue_submit_text(self, text: str) -> None:
-        """Обрабатывает диалог от frontend клиента."""
-        # Имитируем _on_dialogue_submit
-        handler = getattr(self, "_process_dialogue_text", None)
-        if handler:
-            handler(text)
-        else:
-            # Fallback: прямая генерация фразы
-            from services.llm import generate_phrase
-            from config import SHY_EMOTIONS
-            import random
-            self._dialogue_history.append({"role": "user", "content": text})
-            self._llm_busy = True
-
-            def _cb(phrase, emotion, *_):
+        """Передаём текст миксину без зависимости от Tkinter."""
+        def submit():
+            if self._desktop_command(text):
+                return
+            if self._llm_busy:
+                self._dialogue_cancel()
+                self._dialogue_active = True
+                self.bubble.show("Ещё отвечаю. Оставлю текст в поле ввода.")
+                self._broadcast({"type": "dialogue_open", "draft": text})
+                return
+            try:
+                self._process_dialogue_text(text.strip())
+            except Exception:
                 self._llm_busy = False
-                if phrase:
-                    em = emotion or "neutral"
-                    self._show_phrase(phrase, em)
+                log.warning("[dialogue] Ошибка подготовки ответа")
+                self.bubble.show("Не получилось ответить. Попробуем ещё раз?")
 
-            generate_phrase("dialogue_reply", _cb,
-                            dialogue_history=self._dialogue_history)
+        self.root.after(0, submit)
 
-    # ── Stubs для UI методов ──────────────────────────────────────────────────
+    def _toggle_voice(self):
+        self.muted = not self.muted
+        self.bubble.show("Новые реплики покажу текстом." if self.muted else "Голос включён.")
+        self._save_preferences()
+
+    def _desktop_command(self, text):
+        from services.desktop_commands import parse
+        import time
+
+        import re
+        reply = self.continuity.projects.command(text)
+        if reply is not None:
+            self._dialogue_cancel()
+            self.bubble.show(reply)
+            return True
+        note = re.fullmatch(r"(?:/|юки[ ,!]+)(?:запомни|спроси завтра)[ ,:]+(.+)",
+                            text.strip(), re.I)
+        if note:
+            self._dialogue_cancel()
+            if not self.continuity.enabled:
+                self.bubble.show("Темы отключены. Загляни в «О чём мы говорили».")
+            elif self.continuity.remember(note[1], explicit=True):
+                self.bubble.show("Запомнила. Вернусь к этому со следующего дня.")
+            else:
+                self.bubble.show("Не записала. Попробуй до 110 символов без ссылок и секретов.")
+            return True
+        command = parse(text)
+        if not command:
+            return False
+        self._dialogue_cancel()
+        if command == "focus":
+            if self._pomo_running:
+                self.bubble.show("Таймер уже идёт.")
+            else:
+                self._start_pomo()
+        elif command in ("pause_focus", "resume_focus", "stop_focus"):
+            if not self._pomo_running:
+                self.bubble.show("Таймер не запущен.")
+            elif command == "stop_focus":
+                self._pomo_stop()
+                self.bubble.show("Остановила таймер.")
+            elif self._pomo_paused != (command == "pause_focus"):
+                self._pomo_pause_toggle()
+        elif command == "track":
+            self._radio_announce(manual=True)
+        elif command in ("radio_on", "radio_off"):
+            if self.radio.enabled != (command == "radio_on"):
+                self._toggle_radio()
+            else:
+                self.bubble.show("Радио уже включено." if self.radio.enabled else "Радио уже выключено.")
+        elif command in ("mute", "unmute"):
+            if self.muted != (command == "mute"):
+                self._toggle_voice()
+            else:
+                self.bubble.show("Уже пишу текстом." if self.muted else "Голос уже включён.")
+        elif command in ("quiet", "resume"):
+            if (self._quiet_until > time.monotonic()) != (command == "quiet"):
+                self._toggle_quiet()
+            else:
+                self.bubble.show("Пауза уже действует." if command == "quiet" else "Я на связи.")
+        else:
+            self.bubble.show("Скажи «Юки, что играет?» или напиши /только текст, /включи голос, /включи радио.")
+        return True
+
+    def _save_preferences(self):
+        from services import preferences
+        if not preferences.save(self._prefs_path, self.radio.enabled, self.auto_vision,
+                                self.muted, self.overlay_position, self.pastimes_off, self.beat_off):
+            self.bubble.show("Настройки изменились только до перезапуска.")
 
     def _dialogue_show_entry(self) -> None:
         """В backend-режиме: сообщаем frontend открыть input."""
@@ -776,7 +854,12 @@ class BackendApp(
     def _on_stt_ready(self) -> None:
         pass
 
-    def _start_pomo(self) -> None:
+    def _start_pomo(self, minutes=None) -> None:
+        from config import POMODORO_WORK_SEC
+        if self._pomo_running:
+            return
+        self._work_seconds = POMODORO_WORK_SEC if minutes is None else minutes * 60
+        self._pomo_generation += 1
         self._pomo_running = True
         self._pomo_paused = False
         self._pomo_sessions = 0
