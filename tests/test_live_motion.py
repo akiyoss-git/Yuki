@@ -161,17 +161,30 @@ def test_mesh_anchors_neck_and_never_folds():
 
 
 @pytest.mark.parametrize("turn", [-1., -.5, .5, 1.])
-def test_turn_preserves_glasses_and_mouth_geometry(turn):
+def test_turn_projects_chin_ears_and_hair_at_different_depths(turn):
     from ui.mesh import HeadMesh, X, Y
     from ui.rig import Pose
     mesh = HeadMesh()
     front, _ = mesh.coordinates(Pose(pitch=.6, jaw=.8))
-    turned, _ = mesh.coordinates(Pose(turn=turn, pitch=.6, jaw=.8))
-    # При том же кивке и звуке поворот только сдвигает черты лица.
-    features = (abs(X-285) < 105) & (Y >= 242) & (Y <= 396)
-    delta = (turned-front)[features]
-    np.testing.assert_allclose(delta[:, 0], -10*turn, atol=.001)
-    np.testing.assert_allclose(delta[:, 1], 0., atol=.001)
+    turned, hair = mesh.coordinates(Pose(turn=turn, pitch=.6, jaw=.8))
+    # Прослеживаем исходную точку на экране, инвертируя UV строки.
+    def shift(uv, x, y):
+        row = round(y/11)
+        return np.interp(x, uv[row,:,0], X[row])-x
+
+    nose = shift(turned, 285, 341)
+    chin = shift(turned, 285, 407)
+    ear = shift(turned, 285-94*np.sign(turn), 330)
+    back = shift(turned, 285+123*np.sign(turn), 308)
+    assert 20 < nose/turn < 33
+    assert abs(nose-chin) < 2
+    assert back/turn < 0 < ear/turn < nose/turn
+    assert shift(hair, 285, 275)/turn > nose/turn
+    np.testing.assert_allclose(turned[:,:,1], front[:,:,1])
+    # Не допускаем сильной асимметрии глаз при повороте.
+    widths = [30 + shift(turned, x+15, 319)-shift(turned, x-15, 319)
+              for x in (239, 331)]
+    assert min(widths) > 22 and max(widths) < 36
 
 
 def test_hair_lags_then_settles():
@@ -203,9 +216,9 @@ def test_gpu_matches_cpu_and_reuses_layers():
             for image in (ref, actual):
                 image[image[:,:,3] == 0] = 0
             assert np.mean(abs(ref-actual)) < 4.
-            if i == 0:
+            if i == 1:
                 layers = gpu.mesh.gpu.layers.copy()
-            else:
+            elif i == 2:
                 assert layers == gpu.mesh.gpu.layers
     finally:
         gpu.mesh.close()

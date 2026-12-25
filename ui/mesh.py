@@ -37,30 +37,66 @@ class Locks:
 
 class HeadMesh:
     def __init__(self):
-        # Единая плоскость от бровей до подбородка. Переход за пределами оправы.
-        u = (X-285)/119
-        self.depth = ramp((Y-130)/100)*ramp((170-abs(X-285))/60)
-        self.nod = self.depth*ramp((425-Y)/65)
-        # Подбородок следует за лицом. За ним сетка возвращается к оси шеи.
-        self.turn = self.depth*(7 + 3*ramp((418-Y)/22))*ramp((440-Y)/22)
-        self.forehead = ramp((Y-110)/145)*ramp((370-Y)/72)*np.maximum(0, 1-u*u)
+        # Сечение головы в координатах исходного рисунка. Ось Y проходит
+        # между ушами. Положительная Z направлена от затылка к зрителю.
+        radius = abs(X-285)
+        self.nod = ramp((Y-130)/100)*ramp((170-radius)/60)*ramp((425-Y)/65)
+        crown = ramp((Y-135)/110)
+        self.skull = np.interp(radius, [0, 30, 60, 82, 100, 126],
+                               [78, 76, 70, 40, 10, -16])*crown
+        self.fringe = np.interp(radius, [0, 30, 65, 92, 110],
+                                [96, 93, 79, 48, 23])*crown
+        self.weight = ramp((Y-106)/60)*ramp((440-Y)/18)*ramp((260-radius)/85)
         self.tips = ramp((Y-221)/202)
         self.right = ramp((X-242)/84)
         self.chin = ramp((Y-381)/30)*ramp((430-Y)/16)*ramp((55-abs(X-285))/37)
         self.gpu = None
 
+    def project(self, depth, angle):
+        # Ортографическая проекция поворота вокруг вертикальной оси.
+        # Для обратной выборки текстуры обращаем монотонные сечения по X.
+        dest = 285 + (X-285)*np.cos(angle) + depth*np.sin(angle)
+        uv = GRID.copy()
+        for row, projected in enumerate(dest):
+            uv[row,:,0] = np.interp(X[row], projected, X[row])
+        uv[:,:,0] = X + (uv[:,:,0]-X)*self.weight
+        return uv
+
     def coordinates(self, p):
-        turn = max(-1., min(1., p.turn))
-        skin = GRID.copy()
-        skin[:,:,0] -= turn*self.turn
+        angle = np.deg2rad(22*max(-1., min(1., p.turn)))
+        skin = self.project(self.skull, angle)
         skin[:,:,1] -= 5*p.pitch*self.nod + 2.4*p.jaw*self.chin
-        hair = GRID.copy()
+        hair = self.project(self.fringe, angle)
         left, right, bangs = p.locks
-        hair[:,:,0] -= (8*turn + .48*bangs)*self.forehead
-        hair[:,:,0] -= 3*turn*self.depth
+        hair[:,:,0] -= .48*bangs*self.nod
         hair[:,:,0] -= self.tips*(left + (right-left)*self.right)
-        hair[:,:,1] -= .32*self.tips*(right-left) + 2*p.pitch*self.forehead
+        hair[:,:,1] -= .32*self.tips*(right-left) + 2*p.pitch*self.nod
         return skin, hair
+
+    def register_view(self, image, sign):
+        # Привязываем новый рисунок к UV анфаса один раз при загрузке.
+        # Опорные точки рисунка 1254×1254 — макушка, кончик подбородка и виски.
+        angle = np.deg2rad(22*sign)
+        yy, xx = np.indices((H, W), dtype=np.float32)
+        src = np.asarray(image)
+        layers = []
+        for depth in (self.skull, self.fringe):
+            delta = self.weight*((X-285)*(np.cos(angle)-1) + depth*np.sin(angle))
+            shift = cv2.remap(delta.astype(np.float32), xx/14, yy/11, cv2.INTER_LINEAR)
+            u = 610 + (sign*(xx-285+shift)+8)/.267
+            v = 116 + (yy-136)/.28
+            layers.append(cv2.remap(src, u, v, cv2.INTER_LINEAR))
+        base, fringe = layers
+        # Маска волос закрывает глаза и оправу только там, где проходит чёлка.
+        def hair_mask(layer):
+            r, g, b = [v.astype(np.float32) for v in cv2.split(layer)[:3]]
+            return ramp((20-(r-b))/13)*ramp((yy-160)/35)*ramp((370-yy)/32)
+        fringe[:,:,3] = np.rint(fringe[:,:,3]*hair_mask(fringe)).astype(np.uint8)
+        # За движущимися прядями продолжается кожа. Затылок остаётся за шеей.
+        inside = (abs(xx-285)<79) & (yy>221) & (yy<345) & (hair_mask(base)>.5)
+        base[inside] = (253,241,220,255)
+        base[(yy>381) & (abs(xx-285)<68) & (base[:,:,0]<180) & (yy>420-abs(xx-285)*.58),3] = 0
+        return Image.fromarray(base), Image.fromarray(fringe)
 
     def enable_gl(self):
         try:
@@ -82,6 +118,8 @@ class HeadMesh:
             mapping = dense[5:5+H, 7:7+W] - (.5, 0.)
             return Image.fromarray(cv2.remap(np.asarray(image), mapping.astype(np.float32),
                                              None, cv2.INTER_LINEAR))
+        if hair is None:
+            return sample(skin, a)
         return Image.alpha_composite(sample(skin, a), sample(hair, b))
 
 
@@ -113,6 +151,9 @@ class GLMesh:
             uniform sampler2D glasses;
             uniform sampler2D expression;
             uniform sampler2D blush;
+            uniform sampler2D sideBase;
+            uniform sampler2D sideHair;
+            uniform float turnMix;
             uniform float warmth;
             uniform bool head;
             in vec2 uv;
@@ -124,6 +165,7 @@ class GLMesh:
             void main() {
                 color = over(vec4(0),texture(base,uv));
                 if (head) {
+                    color = mix(color,over(vec4(0),texture(sideBase,uv)),turnMix);
                     vec2 local = (uv*vec2(574,440)-vec2(190,240))/vec2(190,166);
                     if (all(greaterThanEqual(local,vec2(0))) && all(lessThan(local,vec2(1))))
                         color = over(color,texture(expression,local));
@@ -131,11 +173,12 @@ class GLMesh:
                     tint.a *= warmth;
                     color = over(color,tint);
                     color = over(color,texture(glasses,uv));
-                    color = over(color,texture(hair,strands));
+                    color = mix(over(color,texture(hair,strands)),
+                                over(color,texture(sideHair,strands)),turnMix);
                 }
             }
         """)
-        for i, key in enumerate(('base','hair','glasses','expression','blush')):
+        for i, key in enumerate(('base','hair','glasses','expression','blush','sideBase','sideHair')):
             prog[key].value = i
         self.layers = {}
         self.canvas = c.texture((574,640), 4)
@@ -196,20 +239,27 @@ class GLMesh:
             c.enable(gl.BLEND)
             c.blend_func = gl.ONE, gl.ONE_MINUS_SRC_ALPHA
             self.program['head'].value = False
+            self.vertices[:,:,2:4] = a / SIZE
+            self.vertices[:,:,4:6] = b / SIZE
+            self.buf.write(self.vertices.tobytes())
+            self.bind('nape', rig.nape, 0)
+            self.place(rig.nape, pose.matrix())
+            self.vao.render()
             self.bind('torso', rig.torso, 0)
             self.place(rig.torso, torso, 384)
             self.flat.render(gl.TRIANGLE_STRIP)
             self.program['head'].value = True
             self.program['warmth'].value = rig.flush
             self.bind('base', rig.base, 0)
+            side, amount = rig.view(pose)
+            self.program['turnMix'].value = amount
+            self.bind(('base',side), rig.views[side][0], 5)
+            self.bind(('hair',side), rig.views[side][1], 6)
             self.bind('hair', rig.hair, 1)
             self.bind('glasses', rig.glasses, 2)
             self.bind('expression', face, 3)
             self.bind('deep' if tint is rig.deep else 'blush', tint, 4)
             self.place(rig.base, pose.matrix())
-            self.vertices[:,:,2:4] = a / SIZE
-            self.vertices[:,:,4:6] = b / SIZE
-            self.buf.write(self.vertices.tobytes())
             self.vao.render()
             self.program['head'].value = False
             for name, matrix in arms:

@@ -226,13 +226,41 @@ class Rig:
         cut = ImageDraw.Draw(self.base)
         cut.polygon([(0,425),(250,425),(250,398),(268,409),(284,416),
                      (301,409),(316,398),(316,425),(574,425),(574,440),(0,440)], fill=0)
+        # Затылочные пряди за шеей, челюсть перед ней. На исходном арте
+        # затылок и подбородок нарисованы на одном слое.
+        self.nape = self.base.copy()
+        back = ImageDraw.Draw(self.nape)
+        back.rectangle((0,0,574,376), fill=0)
+        back.rectangle((0,377,197,440), fill=0)
+        back.rectangle((371,377,574,440), fill=0)
+        back.polygon([(219,377),(285,421),(351,377)], fill="#433851")
+        back.polygon([(243,395),(284,413),(327,395),(309,416),(257,416)], fill="#433851")
+        cut.polygon([(197,382),(228,382),(251,398),(268,409),(284,416),(301,409),
+                     (316,398),(340,382),(371,382),(371,440),(197,440)], fill=0)
         # За линией челюсти продолжаем исходную тень шеи без поперечного шва.
         self.torso = Image.new("RGBA", (574,256))
         self.torso.paste(body.crop((0,425,574,640)), (0,41))
         neck = body.crop((251,425,314,426)).resize((63,41))
         self.torso.paste(neck, (251,0))
         self.hair = read("hair").crop((0,0,574,440))
+        with Image.open(path / "turn_right.png") as view:
+            self.views = {side: self.mesh.register_view(view.convert("RGBA"), side)
+                          for side in (-1, 1)}
         self.glasses = read("glasses").crop((0,0,574,440))
+        for side, (profile, _) in self.views.items():
+            profile.paste(self.base.crop((279,340,292,356)), (279,340))
+            # Сохраняем пробор и чёлку во всех ракурсах. Новый рисунок открывает
+            # висок, ухо, затылок и скулу, когда они становятся видны сбоку.
+            yy, xx = np.indices((440,574), dtype=np.float32)
+            temple = np.clip(((285-xx)*side-49)/10, 0, 1)*np.clip((yy-165)/72, 0, 1)
+            jaw = np.clip((yy-355)/20, 0, 1)
+            mask = Image.fromarray((255*np.maximum(temple, jaw)).astype(np.uint8))
+            fringe = self.views[side][1]
+            self.views[side] = (Image.composite(profile, self.base, mask),
+                                Image.composite(fringe, self.hair, mask))
+        # Концы дужек скрыты боковыми прядями, не пересекают открытое ухо.
+        ImageDraw.Draw(self.glasses).rectangle((0,300,204,360), fill=0)
+        ImageDraw.Draw(self.glasses).rectangle((366,300,574,360), fill=0)
         self.blush = read("shyness_marks/shy").crop((0,0,574,440))
         self.deep = read("shyness_marks/very_shy").crop((0,0,574,440))
         self.arms = {p.stem: read("hands/"+p.stem) for p in (path/"hands").glob("*.png")}
@@ -326,6 +354,9 @@ class Rig:
             face.alpha_composite(self.mouths[mouth], (60,115))
         return face
 
+    def view(self, p):
+        return (1 if p.turn >= 0 else -1), smooth((abs(p.turn)-.46)/.46)
+
     def render(self, t, p, emotion, hands=(), shy="not shy", speaking=False):
         dt = .033 if self.last_render is None else max(0., min(.15, t-self.last_render))
         self.last_render = t
@@ -368,15 +399,19 @@ class Rig:
                 logging.getLogger(__name__).exception("Переход на CPU")
                 self.mesh.close()
         frame = Image.new("RGBA",(574,640))
+        frame.alpha_composite(transform(self.mesh.render(self.nape, None, p), p.matrix()))
         frame.alpha_composite(transform(self.torso, torso_matrix), (0,384))
-        head = self.base.copy()
+        side, amount = self.view(p)
+        base, fringe = self.views[side]
+        head = Image.blend(self.base, base, amount)
+        hair = Image.blend(self.hair, fringe, amount)
         head.alpha_composite(face, (190,240))
         if self.flush > .01:
             tint = tint.copy()
             tint.putalpha(tint.getchannel("A").point(lambda a: a*self.flush))
             head.alpha_composite(tint)
         head.alpha_composite(self.glasses)
-        head = self.mesh.render(head, self.hair, p)
+        head = self.mesh.render(head, hair, p)
         frame.alpha_composite(transform(head, p.matrix()))
         for name, matrix in arms:
             frame.alpha_composite(transform(self.arms[name],matrix))
