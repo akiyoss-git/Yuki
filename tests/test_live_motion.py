@@ -140,3 +140,31 @@ def test_gesture_alternation_pause_and_mood():
     assert p.gesture > .5
     assert not g.sample(.8, p, 0, "neutral")
     assert g.sample(2., p, .5, "confused") == ("left_to_face",)
+
+
+def test_mesh_anchors_neck_and_never_folds():
+    from ui.mesh import GRID, HeadMesh
+    from ui.rig import Pose
+    mesh = HeadMesh()
+    for turn in (-1, 0, 1):
+        for pitch in (-.5, 1.):
+            for d in (-8., 8.):
+                pose = Pose(turn=turn, pitch=pitch, jaw=1., locks=(d, -d, d))
+                skin, hair = mesh.coordinates(pose)
+                np.testing.assert_allclose(skin[-1], GRID[-1])
+                np.testing.assert_allclose(hair[0], GRID[0])
+                for uv in (skin, hair):
+                    dx = np.diff(uv, axis=1)
+                    dy = np.diff(uv, axis=0)
+                    for x, y in ((dx[:-1], dy[:,:-1]), (dx[1:], dy[:,1:])):
+                        assert np.min(x[:,:,0]*y[:,:,1]-x[:,:,1]*y[:,:,0]) > 0
+
+
+def test_hair_lags_then_settles():
+    from ui.mesh import Locks
+    hair = Locks()
+    left, right, bangs = hair.step(.04, 7.)
+    assert -8 < left < right < bangs < 0
+    for _ in range(60):
+        offsets = hair.step(1/30, 7.)
+    assert max(map(abs, offsets)) < .001

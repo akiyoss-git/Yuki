@@ -15,6 +15,7 @@ class Animator:
     def __init__(self, owner, props, demo=False):
         from ui.rig import Rig, Motion, Gestures
         self.rig = Rig(ASSETS_DIR / "build-a-girl")
+        self.rig.mesh.enable_gl()
         self.motion = Motion()
         self.gestures = Gestures()
         self.last_word = -10.
@@ -32,6 +33,7 @@ class Animator:
 
     def stop(self):
         self.audio.stop()
+        self.rig.mesh.close()
         if self.job is not None:
             self.owner.root.after_cancel(self.job)
             self.job = None
@@ -115,6 +117,7 @@ class Animator:
         except Exception:
             log.exception("Остановлен рендер анимации")
             self.audio.stop()
+            self.rig.mesh.close()
             self.props.live = False
             app._animator = None
             self.props.animator = None

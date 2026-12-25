@@ -5,6 +5,7 @@ from math import sin, cos, pi, exp
 import cv2
 import numpy as np
 from PIL import Image, ImageDraw
+from ui.mesh import HeadMesh, Locks
 
 
 @dataclass
@@ -23,7 +24,8 @@ class Pose:
     brow: float = 0
     lids: float = 0
     jaw: float = 0
-    hair: float = 0
+    turn: float = 0.
+    locks: tuple = (0., 0., 0.)
     lift: float = 0
 
     def matrix(self):
@@ -88,7 +90,7 @@ class Motion:
         self.last = None
         self.last_mode = None
         self.since = 0.
-        self.last_roll = 0.
+        self.locks = Locks()
         self.blink_at = -10.
 
     def sample(self, t, mode=None, emotion="neutral", beat=0., speech=0.,
@@ -177,9 +179,14 @@ class Motion:
             value = getattr(pose, key)
             setattr(pose, key, value + (target-value)*(1-exp(-speed*dt)))
         pose.lids = blink
-        pose.hair += (clamp(.5+(self.last_roll-pose.roll)*.24)*2-1)*1.5
-        pose.hair *= exp(-dt*9)
-        self.last_roll = pose.roll
+        # Сначала переводим взгляд и только потом разворачиваем голову.
+        turn = pose.gaze * (.45 if target is not None else .29)
+        if mode in ("book", "focus", "music"):
+            turn *= .45
+        if mode in ("tea", "nap") or listening:
+            turn = 0.
+        pose.turn += (turn-pose.turn)*(1-exp(-6*dt))
+        pose.locks = self.locks.step(dt, 9*pose.turn + 1.65*pose.roll + pose.x)
         return pose
 
 
@@ -208,6 +215,7 @@ def transform(layer, matrix):
 
 class Rig:
     def __init__(self, path):
+        self.mesh = HeadMesh()
         def read(name):
             with Image.open(path / (name + ".png")) as im:
                 return im.convert("RGBA").resize((574, 640), Image.Resampling.LANCZOS)
@@ -338,15 +346,15 @@ class Rig:
             p.lids = max(before, sin(pi*f)**2)
             face = self._face(self.previous_face if f < .5 else emotion, p, speaking)
             p.lids = before
-        head.alpha_composite(face, (190+round(p.x*.9),240+round(5*p.pitch)))
+        head.alpha_composite(face, (190,240))
         warm = shy != "not shy" or emotion in ("love","embarrassed")
         self.flush += (float(warm)-self.flush)*(1-exp(-dt*(5 if warm else 3)))
         if self.flush > .01:
             tint = (self.deep if shy == "very shy" else self.blush).copy()
             tint.putalpha(tint.getchannel("A").point(lambda a: a*self.flush))
             head.alpha_composite(tint)
-        head.alpha_composite(self.glasses, (round(p.x*.5),round(4*p.pitch)))
-        head.alpha_composite(self.hair, (round(p.hair),round(p.pitch*-2)))
+        head.alpha_composite(self.glasses)
+        head = self.mesh.render(head, self.hair, p)
         frame.alpha_composite(transform(head, p.matrix()))
         for name in self.arms:
             weight = self.arm_weights.get(name,0.)
