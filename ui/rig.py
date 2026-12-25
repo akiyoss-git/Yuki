@@ -6,6 +6,7 @@ from math import sin, cos, pi, exp
 import cv2
 import numpy as np
 from PIL import Image, ImageDraw
+from ui.arms import ArmRig, load_gestures, split_sleeves
 from ui.mesh import HeadMesh, Locks
 
 
@@ -209,8 +210,8 @@ FEATURES = {
 }
 
 
-def transform(layer, matrix):
-    return Image.fromarray(cv2.warpAffine(np.asarray(layer), matrix, layer.size,
+def transform(layer, matrix, size=None):
+    return Image.fromarray(cv2.warpAffine(np.asarray(layer), matrix, size or layer.size,
                                          flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT))
 
 
@@ -252,23 +253,18 @@ class Rig:
             # Сохраняем пробор и чёлку во всех ракурсах. Новый рисунок открывает
             # висок, ухо, затылок и скулу, когда они становятся видны сбоку.
             yy, xx = np.indices((440,574), dtype=np.float32)
-            temple = np.clip(((285-xx)*side-49)/10, 0, 1)*np.clip((yy-165)/72, 0, 1)
+            temple = np.clip(((285-xx)*side-49)/10, 0, 1)*np.clip((yy-192)/48, 0, 1)
             jaw = np.clip((yy-355)/20, 0, 1)
             mask = Image.fromarray((255*np.maximum(temple, jaw)).astype(np.uint8))
             fringe = self.views[side][1]
-            self.views[side] = (Image.composite(profile, self.base, mask),
-                                Image.composite(fringe, self.hair, mask))
+            self.views[side] = (Image.composite(profile.convert("RGBa"), self.base.convert("RGBa"), mask).convert("RGBA"),
+                                Image.composite(fringe.convert("RGBa"), self.hair.convert("RGBa"), mask).convert("RGBA"))
         # Концы дужек скрыты боковыми прядями, не пересекают открытое ухо.
         ImageDraw.Draw(self.glasses).rectangle((0,300,204,360), fill=0)
         ImageDraw.Draw(self.glasses).rectangle((366,300,574,360), fill=0)
         self.blush = read("shyness_marks/shy").crop((0,0,574,440))
         self.deep = read("shyness_marks/very_shy").crop((0,0,574,440))
-        self.arms = {p.stem: read("hands/"+p.stem) for p in (path/"hands").glob("*.png")}
-        for name, arm in self.arms.items():
-            extended = Image.new("RGBA", (574, 684))
-            extended.paste(arm)
-            extended.paste(arm.crop((0,639,574,640)).resize((574,44)), (0,640))
-            self.arms[name] = extended
+        self.arms = load_gestures(path)
         self.eyes, self.brows, self.mouths = {}, {}, {}
         for key in sorted({part for group in FEATURES.values() for part in group}):
             face = read("eyes/"+key)
@@ -278,7 +274,8 @@ class Rig:
             self.mouths[key] = face.crop((250,355,320,405))
         self.last_face = None
         self.face_since = 0
-        self.arm_weights = {}
+        self.arms.update(split_sleeves(self.torso))
+        self.arm_rig = ArmRig()
         self.last_render = None
         self.flush = 0.
         # Неподвижный контур глаза. Максимальное смещение в зоне радужки.
@@ -378,28 +375,17 @@ class Rig:
         warm = shy != "not shy" or emotion in ("love","embarrassed")
         self.flush += (float(warm)-self.flush)*(1-exp(-dt*(5 if warm else 3)))
         tint = self.deep if shy == "very shy" else self.blush
-        arms = []
-        for name in self.arms:
-            weight = self.arm_weights.get(name,0.)
-            weight += (float(name in hands)-weight)*(1-exp(-10*dt))
-            self.arm_weights[name] = weight
-            if weight < .02:
-                continue
-            side = 1 if name.startswith("left") else -1
-            swing = p.gesture if name.endswith("_towards") else p.gesture*.24
-            angle = -side*((1-weight)*23 + swing*13 + p.accent*3)
-            matrix = cv2.getRotationMatrix2D((284+side*97,638), angle,1.)
-            matrix[0,2] += p.x*1.3
-            matrix[1,2] += (1-weight)*290+p.y*1.5 - swing*11
-            arms.append((name, matrix))
+        sleeves, arms = self.arm_rig.pose(dt, hands, p, torso_matrix)
         if self.mesh.gpu is not None:
             try:
-                return self.mesh.gpu.draw(self, p, face, tint, torso_matrix, arms)
+                return self.mesh.gpu.draw(self, p, face, tint, torso_matrix, sleeves, arms)
             except Exception:
                 logging.getLogger(__name__).exception("Переход на CPU")
                 self.mesh.close()
         frame = Image.new("RGBA",(574,640))
         frame.alpha_composite(transform(self.mesh.render(self.nape, None, p), p.matrix()))
+        for name, matrix in sleeves:
+            frame.alpha_composite(transform(self.arms[name], matrix, frame.size))
         frame.alpha_composite(transform(self.torso, torso_matrix), (0,384))
         side, amount = self.view(p)
         base, fringe = self.views[side]
@@ -414,7 +400,7 @@ class Rig:
         head = self.mesh.render(head, hair, p)
         frame.alpha_composite(transform(head, p.matrix()))
         for name, matrix in arms:
-            frame.alpha_composite(transform(self.arms[name],matrix))
+            frame.alpha_composite(transform(self.arms[name], matrix, frame.size))
         result = cv2.resize(np.asarray(frame),(287,320),interpolation=cv2.INTER_AREA)
         result[:,:,3] = np.where(result[:,:,3]>115,255,0)
         return Image.fromarray(result)

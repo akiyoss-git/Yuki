@@ -207,7 +207,7 @@ def test_gpu_matches_cpu_and_reuses_layers():
     if gpu.mesh.gpu is None:
         pytest.skip("OpenGL 3.3 unavailable")
     try:
-        for i, turn in enumerate((-1., 0., 1.)):
+        for i, turn in enumerate((-1., 0., 1., 1., -.7)):
             pose = Pose(turn=turn, pitch=.42, roll=3., jaw=.6, locks=(4., -3., 1.))
             args = (i*.12, pose, "love", ("left_towards",), "very shy", True)
             ref, actual = (np.array(r.render(*args), dtype=float) for r in (cpu, gpu))
@@ -216,9 +216,47 @@ def test_gpu_matches_cpu_and_reuses_layers():
             for image in (ref, actual):
                 image[image[:,:,3] == 0] = 0
             assert np.mean(abs(ref-actual)) < 4.
-            if i == 1:
+            if i == 0:
                 layers = gpu.mesh.gpu.layers.copy()
-            elif i == 2:
-                assert layers == gpu.mesh.gpu.layers
+            else:
+                for key, texture in layers.items():
+                    assert gpu.mesh.gpu.layers[key] is texture
     finally:
         gpu.mesh.close()
+
+
+@pytest.mark.parametrize("side,sign", [("right",-1), ("left",1)])
+@pytest.mark.parametrize("kind", ["towards", "to_face"])
+def test_arm_frames_and_joint_continuity(side, sign, kind):
+    from ui.arms import ArmRig
+    from ui.rig import Pose
+    rig = ArmRig()
+    phases = set()
+    for _ in range(14):
+        sleeves, layers = rig.pose(1/30, (side+"_"+kind,), Pose(), np.eye(2, 3))
+        name, palm = layers[-1]
+        phases.add(int(name.split("_")[-2]))
+        assert name.endswith("_palm")
+        assert np.linalg.norm(palm[:,0]) == pytest.approx(1.08*np.linalg.norm(palm[:,1]))
+        if len(layers) == 2:
+            forearm = layers[0][1]
+            sleeve = dict(sleeves)[side+"_sleeve"]
+            f = rig.lift[side]
+            lift = 9*f*f*(3-2*f) if kind == "to_face" else 0.
+            np.testing.assert_allclose(forearm @ (165.,204.,1.),
+                                       sleeve @ (282.5+sign*118,654.-lift,1.))
+            np.testing.assert_allclose(palm @ (165.,216.,1.), forearm @ (165.,0.,1.))
+    assert phases == set(range(8))
+    for _ in range(14):
+        _, layers = rig.pose(1/30, (), Pose(), np.eye(2,3))
+    assert not layers
+
+
+def test_switch_gesture_never_doubles_hand():
+    from ui.arms import ArmRig
+    from ui.rig import Pose
+    rig = ArmRig()
+    for goal in ["left_towards"]*12 + ["left_to_face"]*25:
+        _, layers = rig.pose(1/30, (goal,), Pose(), np.eye(2,3))
+        assert sum(name.endswith("_palm") for name, _ in layers) <= 1
+    assert layers[-1][0] == "left_to_face_7_palm"

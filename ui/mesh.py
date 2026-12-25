@@ -83,7 +83,7 @@ class HeadMesh:
         for depth in (self.skull, self.fringe):
             delta = self.weight*((X-285)*(np.cos(angle)-1) + depth*np.sin(angle))
             shift = cv2.remap(delta.astype(np.float32), xx/14, yy/11, cv2.INTER_LINEAR)
-            u = 610 + (sign*(xx-285+shift)+8)/.267
+            u = 610 + (sign*(xx-285+shift)+8)/(.267 - .024*ramp((285-yy)/90))
             v = 116 + (yy-136)/.28
             layers.append(cv2.remap(src, u, v, cv2.INTER_LINEAR))
         base, fringe = layers
@@ -229,7 +229,7 @@ class GLMesh:
         self.program['rowX'].value = (x[0]*w, x[1]*h, x[2])
         self.program['rowY'].value = (y[0]*w, y[1]*h, y[2]+top)
 
-    def draw(self, rig, pose, face, tint, torso, arms):
+    def draw(self, rig, pose, face, tint, torso, sleeves, arms):
         import moderngl as gl
         a, b = rig.mesh.coordinates(pose)
         c = self.ctx
@@ -245,6 +245,10 @@ class GLMesh:
             self.bind('nape', rig.nape, 0)
             self.place(rig.nape, pose.matrix())
             self.vao.render()
+            for name, matrix in sleeves:
+                self.bind(name, rig.arms[name], 0)
+                self.place(rig.arms[name], matrix)
+                self.flat.render(gl.TRIANGLE_STRIP)
             self.bind('torso', rig.torso, 0)
             self.place(rig.torso, torso, 384)
             self.flat.render(gl.TRIANGLE_STRIP)
