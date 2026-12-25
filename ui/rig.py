@@ -1,5 +1,6 @@
 """Послойный рендер Юки. Скелет в координатах 287×320, расчёт с двойным разрешением."""
 from dataclasses import dataclass
+import logging
 from math import sin, cos, pi, exp
 
 import cv2
@@ -328,13 +329,10 @@ class Rig:
     def render(self, t, p, emotion, hands=(), shy="not shy", speaking=False):
         dt = .033 if self.last_render is None else max(0., min(.15, t-self.last_render))
         self.last_render = t
-        frame = Image.new("RGBA",(574,640))
         # Верх корпуса смещается вместе с головой, низ закреплён у края окна.
         sx, sy = 1.55*p.x, 1.48*p.y
         torso_matrix = np.array([[1., -sx/215, sx*256/215],
                                  [-.004*p.roll, 1.-sy/215, sy*256/215+1.136*p.roll]])
-        frame.alpha_composite(transform(self.torso, torso_matrix), (0,384))
-        head = self.base.copy()
         face = self._face(emotion,p,speaking)
         if emotion != self.last_face:
             self.previous_face = self.last_face
@@ -346,16 +344,10 @@ class Rig:
             p.lids = max(before, sin(pi*f)**2)
             face = self._face(self.previous_face if f < .5 else emotion, p, speaking)
             p.lids = before
-        head.alpha_composite(face, (190,240))
         warm = shy != "not shy" or emotion in ("love","embarrassed")
         self.flush += (float(warm)-self.flush)*(1-exp(-dt*(5 if warm else 3)))
-        if self.flush > .01:
-            tint = (self.deep if shy == "very shy" else self.blush).copy()
-            tint.putalpha(tint.getchannel("A").point(lambda a: a*self.flush))
-            head.alpha_composite(tint)
-        head.alpha_composite(self.glasses)
-        head = self.mesh.render(head, self.hair, p)
-        frame.alpha_composite(transform(head, p.matrix()))
+        tint = self.deep if shy == "very shy" else self.blush
+        arms = []
         for name in self.arms:
             weight = self.arm_weights.get(name,0.)
             weight += (float(name in hands)-weight)*(1-exp(-10*dt))
@@ -368,6 +360,25 @@ class Rig:
             matrix = cv2.getRotationMatrix2D((284+side*97,638), angle,1.)
             matrix[0,2] += p.x*1.3
             matrix[1,2] += (1-weight)*290+p.y*1.5 - swing*11
+            arms.append((name, matrix))
+        if self.mesh.gpu is not None:
+            try:
+                return self.mesh.gpu.draw(self, p, face, tint, torso_matrix, arms)
+            except Exception:
+                logging.getLogger(__name__).exception("Переход на CPU")
+                self.mesh.close()
+        frame = Image.new("RGBA",(574,640))
+        frame.alpha_composite(transform(self.torso, torso_matrix), (0,384))
+        head = self.base.copy()
+        head.alpha_composite(face, (190,240))
+        if self.flush > .01:
+            tint = tint.copy()
+            tint.putalpha(tint.getchannel("A").point(lambda a: a*self.flush))
+            head.alpha_composite(tint)
+        head.alpha_composite(self.glasses)
+        head = self.mesh.render(head, self.hair, p)
+        frame.alpha_composite(transform(head, p.matrix()))
+        for name, matrix in arms:
             frame.alpha_composite(transform(self.arms[name],matrix))
         result = cv2.resize(np.asarray(frame),(287,320),interpolation=cv2.INTER_AREA)
         result[:,:,3] = np.where(result[:,:,3]>115,255,0)

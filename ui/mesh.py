@@ -71,12 +71,6 @@ class HeadMesh:
 
     def render(self, skin, hair, pose):
         a, b = self.coordinates(pose)
-        if self.gpu is not None:
-            try:
-                return self.gpu.draw(skin, hair, a, b)
-            except Exception:
-                logging.getLogger(__name__).exception("Переход на CPU")
-                self.close()
         def sample(image, uv):
             # Соседние контрольные точки интерполируются билинейно.
             dense = cv2.resize(uv, (42*14, 41*11), interpolation=cv2.INTER_LINEAR)
@@ -88,7 +82,7 @@ class HeadMesh:
 
 
 class GLMesh:
-    """Один проход по двум текстурам. Координата y=0 в первом ряду буфера."""
+    """Слои остаются на GPU. Обновляются только лицо, матрицы и две сетки."""
     def __init__(self):
         import moderngl
         self.ctx = c = moderngl.create_standalone_context(require=330)
@@ -97,57 +91,137 @@ class GLMesh:
             in vec2 pos;
             in vec2 face;
             in vec2 locks;
+            uniform vec3 rowX;
+            uniform vec3 rowY;
             out vec2 uv;
             out vec2 strands;
             void main() {
-                gl_Position = vec4(pos*2.0-1.0, 0.0, 1.0);
+                vec3 pt = vec3(pos, 1.0);
+                vec2 pixel = vec2(dot(pt,rowX),dot(pt,rowY));
+                gl_Position = vec4(pixel/vec2(287,320)-1.0,0.0,1.0);
                 uv = face;
                 strands = locks;
             }
         """, fragment_shader="""
             #version 330
-            uniform sampler2D skin;
+            uniform sampler2D base;
             uniform sampler2D hair;
+            uniform sampler2D glasses;
+            uniform sampler2D expression;
+            uniform sampler2D blush;
+            uniform float warmth;
+            uniform bool head;
             in vec2 uv;
             in vec2 strands;
             out vec4 color;
+            vec4 over(vec4 bg, vec4 fg) {
+                return vec4(fg.rgb*fg.a,fg.a)+bg*(1.0-fg.a);
+            }
             void main() {
-                vec4 a = texture(skin, uv);
-                vec4 b = texture(hair, strands);
-                float behind = a.a * (1.0-b.a);
-                float alpha = b.a + behind;
-                color = vec4((b.rgb*b.a+a.rgb*behind)/max(alpha, 0.00001), alpha);
+                color = over(vec4(0),texture(base,uv));
+                if (head) {
+                    vec2 local = (uv*vec2(574,440)-vec2(190,240))/vec2(190,166);
+                    if (all(greaterThanEqual(local,vec2(0))) && all(lessThan(local,vec2(1))))
+                        color = over(color,texture(expression,local));
+                    vec4 tint = texture(blush,uv);
+                    tint.a *= warmth;
+                    color = over(color,tint);
+                    color = over(color,texture(glasses,uv));
+                    color = over(color,texture(hair,strands));
+                }
             }
         """)
-        prog['skin'].value = 0
-        prog['hair'].value = 1
-        self.textures = [c.texture(SIZE, 4) for _ in range(2)]
-        for tex in self.textures:
-            tex.repeat_x = tex.repeat_y = False
-        self.fb = c.simple_framebuffer(SIZE, components=4)
+        for i, key in enumerate(('base','hair','glasses','expression','blush')):
+            prog[key].value = i
+        self.layers = {}
+        self.canvas = c.texture((574,640), 4)
+        self.fb = c.framebuffer([self.canvas])
+        self.output = c.simple_framebuffer((287,320), components=4)
+        self.resolve = c.program(vertex_shader="""
+            #version 330
+            out vec2 uv;
+            void main() {
+                uv = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
+                gl_Position = vec4(uv*2.0-1.0,0.0,1.0);
+            }
+        """, fragment_shader="""
+            #version 330
+            in vec2 uv;
+            uniform sampler2D scene;
+            out vec4 color;
+            void main() {
+                vec4 s = texture(scene,uv);
+                color = s.a > 0.451 ? vec4(s.rgb/s.a,1.0) : vec4(0.0);
+            }
+        """)
+        self.final = c.vertex_array(self.resolve, [])
         self.vertices = np.empty((*X.shape, 6), np.float32)
         self.vertices[:,:,:2] = GRID / SIZE
         self.buf = c.buffer(reserve=self.vertices.nbytes, dynamic=True)
         idx = np.arange(X.size, dtype=np.int32).reshape(X.shape)[:-1,:-1,None]
         triangles = idx + np.array([0,1,42,42,1,43], np.int32)
         self.indices = c.buffer(triangles.tobytes())
-        self.vao = c.vertex_array(prog, [(self.buf, '2f 2f 2f', 'pos', 'face', 'locks')],
-                                  self.indices)
+        layout = '2f 2f 2f', 'pos', 'face', 'locks'
+        self.vao = c.vertex_array(prog, [(self.buf, *layout)], self.indices)
+        corners = np.array([[0,0],[1,0],[0,1],[1,1]], np.float32)
+        self.quad = c.buffer(np.tile(corners, (1,3)).tobytes())
+        self.flat = c.vertex_array(prog, [(self.quad, *layout)])
 
-    def draw(self, skin, hair, a, b):
-        with self.ctx:
+    def bind(self, key, image, unit):
+        if key not in self.layers:
+            tex = self.ctx.texture(image.size, 4, image.tobytes())
+            tex.repeat_x = tex.repeat_y = False
+            self.layers[key] = tex
+        elif key == "expression":
+            self.layers[key].write(image.tobytes())
+        self.layers[key].use(unit)
+
+    def place(self, image, matrix, top=0):
+        w, h = image.size
+        x, y = matrix
+        self.program['rowX'].value = (x[0]*w, x[1]*h, x[2])
+        self.program['rowY'].value = (y[0]*w, y[1]*h, y[2]+top)
+
+    def draw(self, rig, pose, face, tint, torso, arms):
+        import moderngl as gl
+        a, b = rig.mesh.coordinates(pose)
+        c = self.ctx
+        with c:
             self.fb.use()
-            for i, layer in enumerate((skin, hair)):
-                self.textures[i].write(layer.tobytes())
-                self.textures[i].use(i)
+            self.fb.clear()
+            c.enable(gl.BLEND)
+            c.blend_func = gl.ONE, gl.ONE_MINUS_SRC_ALPHA
+            self.program['head'].value = False
+            self.bind('torso', rig.torso, 0)
+            self.place(rig.torso, torso, 384)
+            self.flat.render(gl.TRIANGLE_STRIP)
+            self.program['head'].value = True
+            self.program['warmth'].value = rig.flush
+            self.bind('base', rig.base, 0)
+            self.bind('hair', rig.hair, 1)
+            self.bind('glasses', rig.glasses, 2)
+            self.bind('expression', face, 3)
+            self.bind('deep' if tint is rig.deep else 'blush', tint, 4)
+            self.place(rig.base, pose.matrix())
             self.vertices[:,:,2:4] = a / SIZE
             self.vertices[:,:,4:6] = b / SIZE
             self.buf.write(self.vertices.tobytes())
             self.vao.render()
-            return Image.frombytes("RGBA", SIZE, self.fb.read(components=4))
+            self.program['head'].value = False
+            for name, matrix in arms:
+                self.bind(name, rig.arms[name], 0)
+                self.place(rig.arms[name], matrix)
+                self.flat.render(gl.TRIANGLE_STRIP)
+            c.disable(gl.BLEND)
+            self.output.use()
+            self.canvas.use(0)
+            self.final.render(vertices=3)
+            return Image.frombytes("RGBA", (287,320), self.output.read(components=4))
 
     def close(self):
         with self.ctx:
-            for obj in (self.vao, self.indices, self.buf, self.fb, *self.textures, self.program):
+            for obj in (self.vao, self.flat, self.final, self.quad, self.indices, self.buf,
+                        self.fb, self.output, self.canvas, *self.layers.values(),
+                        self.program, self.resolve):
                 obj.release()
         self.ctx.release()

@@ -29,6 +29,7 @@ class Animator:
         self.pointer = None
         self.look_until = 0.
         self.photo = None
+        self.buffers = []
         self.frames = 0
 
     def stop(self):
@@ -93,8 +94,13 @@ class Animator:
             if self.gestures.hand:
                 self.gestures = type(self.gestures)()
         img = self.rig.render(t, pose, app._current_emotion, hands, app._current_shy, speaking)
-        # Новый PhotoImage гарантирует очистку прозрачных пикселей прошлого кадра.
-        self.photo = ImageTk.PhotoImage(img, master=app.root)
+        # Обновляем невидимый буфер, затем меняем кадр на холсте.
+        if len(self.buffers) < 2:
+            self.photo = ImageTk.PhotoImage(img, master=app.root)
+            self.buffers.append(self.photo)
+        else:
+            self.photo = self.buffers[self.frames % 2]
+            self.photo.paste(img)
         app.canvas.itemconfigure(app._sprite_item, image=self.photo)
         app._current_photo = self.photo
         if mode:

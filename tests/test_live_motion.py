@@ -168,3 +168,30 @@ def test_hair_lags_then_settles():
     for _ in range(60):
         offsets = hair.step(1/30, 7.)
     assert max(map(abs, offsets)) < .001
+
+
+def test_gpu_matches_cpu_and_reuses_layers():
+    from pathlib import Path
+    from ui.rig import Rig, Pose
+
+    assets = Path(__file__).resolve().parents[1] / "assets" / "build-a-girl"
+    cpu, gpu = Rig(assets), Rig(assets)
+    gpu.mesh.enable_gl()
+    if gpu.mesh.gpu is None:
+        pytest.skip("OpenGL 3.3 unavailable")
+    try:
+        for i, turn in enumerate((-1., 0., 1.)):
+            pose = Pose(turn=turn, pitch=.42, roll=3., jaw=.6, locks=(4., -3., 1.))
+            args = (i*.12, pose, "love", ("left_towards",), "very shy", True)
+            ref, actual = (np.array(r.render(*args), dtype=float) for r in (cpu, gpu))
+            assert gpu.mesh.gpu is not None
+            # Сравниваем видимые цвета, игнорируя RGB прозрачных пикселей.
+            for image in (ref, actual):
+                image[image[:,:,3] == 0] = 0
+            assert np.mean(abs(ref-actual)) < 4.
+            if i == 0:
+                layers = gpu.mesh.gpu.layers.copy()
+            else:
+                assert layers == gpu.mesh.gpu.layers
+    finally:
+        gpu.mesh.close()
