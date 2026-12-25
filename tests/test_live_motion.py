@@ -137,8 +137,8 @@ def test_gesture_alternation_pause_and_mood():
     assert not g.sample(0, p, 0, "neutral")
     assert g.sample(.1, p, .1, "neutral", True) == ("right_towards",)
     assert g.sample(.4, p, .6, "neutral", True) == ("right_towards",)
-    assert p.gesture > .5
-    assert not g.sample(.8, p, 0, "neutral")
+    assert p.gesture > .35
+    assert not g.sample(.9, p, 0, "neutral")
     assert g.sample(2., p, .5, "confused") == ("left_to_face",)
 
 
@@ -232,7 +232,7 @@ def test_arm_frames_and_joint_continuity(side, sign, kind):
     from ui.rig import Pose
     rig = ArmRig()
     phases = set()
-    for _ in range(14):
+    for _ in range(22):
         sleeves, layers = rig.pose(1/30, (side+"_"+kind,), Pose(), np.eye(2, 3))
         name, palm = layers[-1]
         phases.add(int(name.split("_")[-2]))
@@ -247,7 +247,7 @@ def test_arm_frames_and_joint_continuity(side, sign, kind):
                                        sleeve @ (282.5+sign*118,654.-lift,1.))
             np.testing.assert_allclose(palm @ (165.,216.,1.), forearm @ (165.,0.,1.))
     assert phases == set(range(8))
-    for _ in range(14):
+    for _ in range(22):
         _, layers = rig.pose(1/30, (), Pose(), np.eye(2,3))
     assert not layers
 
@@ -256,7 +256,22 @@ def test_switch_gesture_never_doubles_hand():
     from ui.arms import ArmRig
     from ui.rig import Pose
     rig = ArmRig()
-    for goal in ["left_towards"]*12 + ["left_to_face"]*25:
+    for goal in ["left_towards"]*20 + ["left_to_face"]*42:
         _, layers = rig.pose(1/30, (goal,), Pose(), np.eye(2,3))
         assert sum(name.endswith("_palm") for name, _ in layers) <= 1
     assert layers[-1][0] == "left_to_face_7_palm"
+
+
+@pytest.mark.parametrize("kind", ["towards", "to_face"])
+def test_wrist_enters_gradually_along_arc(kind):
+    from ui.arms import ArmRig
+    from ui.rig import Pose
+    rig = ArmRig()
+    points = []
+    for _ in range(20):
+        _, layers = rig.pose(1/30, ("left_"+kind,), Pose(), np.eye(2, 3))
+        points.append(layers[-1][1] @ (165.,216.,1.))
+    x, y = np.array(points).T
+    assert y[0] > 690 and y[-1] < 560
+    assert x.max() > max(x[0],x[-1]) + 15
+    assert np.abs(np.diff(y)).max() < 23

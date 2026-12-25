@@ -78,11 +78,11 @@ class Gestures:
             self.started = self.voiced = t
         self.previous = level
         age = t-self.started
-        if not self.hand or age > 1.12 or t-self.voiced > .34:
+        if not self.hand or age > 1.24 or (age > .72 and t-self.voiced > .34):
             self.hand = None
             pose.gesture = 0.
             return ()
-        pose.gesture = smooth(age/.26)*(1-smooth((age-.52)/.60))*(.8+.35*pose.accent)
+        pose.gesture = smooth(age/.56)*(1-smooth((age-.68)/.56))*(.8+.35*pose.accent)
         return (self.hand,)
 
 

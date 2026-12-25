@@ -69,20 +69,23 @@ class ArmRig:
     def __init__(self):
         self.active = {}
         self.lift = {"right": 0., "left": 0.}
+        self.swing = self.turn = 0.
 
     def pose(self, dt, hands, p, torso):
         sleeves, forearms = [], []
+        self.swing += (p.gesture-self.swing)*(1-np.exp(-12*dt))
+        self.turn += (p.turn-self.turn)*(1-np.exp(-8*dt))
         for side, sign in (("right",-1), ("left",1)):
             goal = next((h for h in hands if h in (side+"_towards", side+"_to_face")), None)
             current = self.active.get(side)
             if not current:
                 current = self.active[side] = goal
             up = current is not None and current == goal
-            fraction = np.clip(self.lift[side] + dt*(2.65 if up else -2.6), 0., 1.)
+            fraction = np.clip(self.lift[side] + min(dt,.055)*(1.72 if up else -1.6), 0., 1.)
             self.lift[side] = fraction
             w = fraction*fraction*(3-2*fraction)
             close = current == side+"_to_face"
-            swing = p.gesture*(.28 if close else 1.)
+            swing = self.swing*(.28 if close else 1.)
             shoulder = (282.5+sign*129.5, 463.)
             upper = cv2.getRotationMatrix2D(shoulder, sign*w*(2+1.6*swing), 1.)
             body = np.eye(3)
@@ -97,23 +100,27 @@ class ArmRig:
             # Поднимаем кисть по дуге снаружи, сохраняя центр локтя.
             # Локоть остаётся под манжетой. Во время сгиба видимая длина
             # предплечья увеличивается, пальцы раскрываются по кадрам атласа.
-            phase = max(0, min(7, int((fraction-.25)*11)))
+            phase = max(0, min(7, int((fraction-.20)*10)))
             key = f"{current}_{phase}"
             angle = -sign*((1-w)*23 + swing*8 + p.accent*2 - 9)
             if close:
-                angle -= p.turn*5
+                angle -= self.turn*5
             scale = .536 if close else .495
             # Предплечье сначала направлено вниз, затем вперёд и вверх.
             # Сокращение в проекции не сжимает пальцы.
-            bend = np.sin(np.pi*(.83*w-.33))
+            # В середине движения запястье описывает дугу наружу.
+            # Одно сглаживание времени, без ускорения при пересечении края окна.
+            bend = 1.65*w-.65
+            arc = sign*(28 if close else 38)*4*w*(1-w)
             forearm = cv2.getRotationMatrix2D((0.,0.), angle, scale)
             forearm[:,0] *= 1.12
             forearm[:,1] *= bend*(1.32 if close else 1.07)
+            forearm[0,1] -= arc/204
             forearm[:,2] = elbow - forearm[:,:2] @ (165.,204.)
             wrist = forearm @ (165.,0.,1.)
-            if bend > .05:
+            if wrist[1] < 646:
                 forearms.append((key+"_forearm", forearm))
-            palm = cv2.getRotationMatrix2D((0.,0.), angle-sign*(1-w)*11, scale)
+            palm = cv2.getRotationMatrix2D((0.,0.), angle-sign*(1-w)*24, scale)
             palm[:,0] *= 1.08
             palm[:,2] = wrist - palm[:,:2] @ (165.,216.)
             forearms.append((key+"_palm", palm))
