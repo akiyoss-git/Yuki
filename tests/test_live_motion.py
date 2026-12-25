@@ -160,6 +160,20 @@ def test_mesh_anchors_neck_and_never_folds():
                         assert np.min(x[:,:,0]*y[:,:,1]-x[:,:,1]*y[:,:,0]) > 0
 
 
+@pytest.mark.parametrize("turn", [-1., -.5, .5, 1.])
+def test_turn_preserves_glasses_and_mouth_geometry(turn):
+    from ui.mesh import HeadMesh, X, Y
+    from ui.rig import Pose
+    mesh = HeadMesh()
+    front, _ = mesh.coordinates(Pose(pitch=.6, jaw=.8))
+    turned, _ = mesh.coordinates(Pose(turn=turn, pitch=.6, jaw=.8))
+    # При том же кивке и звуке поворот только сдвигает черты лица.
+    features = (abs(X-285) < 105) & (Y >= 242) & (Y <= 396)
+    delta = (turned-front)[features]
+    np.testing.assert_allclose(delta[:, 0], -10*turn, atol=.001)
+    np.testing.assert_allclose(delta[:, 1], 0., atol=.001)
+
+
 def test_hair_lags_then_settles():
     from ui.mesh import Locks
     hair = Locks()

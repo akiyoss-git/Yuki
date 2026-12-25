@@ -37,9 +37,12 @@ class Locks:
 
 class HeadMesh:
     def __init__(self):
-        # Глубина у переносицы максимальна, затылок и основание шеи неподвижны.
+        # Единая плоскость от бровей до подбородка. Переход за пределами оправы.
         u = (X-285)/119
-        self.depth = ramp((Y-123)/140)*ramp((426-Y)/65)*np.maximum(0, 1-u*u)
+        self.depth = ramp((Y-130)/100)*ramp((170-abs(X-285))/60)
+        self.nod = self.depth*ramp((425-Y)/65)
+        # Подбородок следует за лицом. За ним сетка возвращается к оси шеи.
+        self.turn = self.depth*(7 + 3*ramp((418-Y)/22))*ramp((440-Y)/22)
         self.forehead = ramp((Y-110)/145)*ramp((370-Y)/72)*np.maximum(0, 1-u*u)
         self.tips = ramp((Y-221)/202)
         self.right = ramp((X-242)/84)
@@ -49,11 +52,12 @@ class HeadMesh:
     def coordinates(self, p):
         turn = max(-1., min(1., p.turn))
         skin = GRID.copy()
-        skin[:,:,0] -= 18*turn*self.depth
-        skin[:,:,1] -= (6*p.pitch + .022*turn*(X-285))*self.depth + 2.4*p.jaw*self.chin
+        skin[:,:,0] -= turn*self.turn
+        skin[:,:,1] -= 5*p.pitch*self.nod + 2.4*p.jaw*self.chin
         hair = GRID.copy()
         left, right, bangs = p.locks
-        hair[:,:,0] -= (11*turn + .48*bangs)*self.forehead
+        hair[:,:,0] -= (8*turn + .48*bangs)*self.forehead
+        hair[:,:,0] -= 3*turn*self.depth
         hair[:,:,0] -= self.tips*(left + (right-left)*self.right)
         hair[:,:,1] -= .32*self.tips*(right-left) + 2*p.pitch*self.forehead
         return skin, hair

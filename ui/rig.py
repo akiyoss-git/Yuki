@@ -291,7 +291,7 @@ class Rig:
                 mask = self.eye_masks[eye, lo]
                 xx, yy = self.eye_grid
                 lid = Image.fromarray(cv2.remap(np.asarray(lid),
-                    xx[:lid.height]-mask*np.float32(2.15*p.gaze),
+                    xx[:lid.height]-mask*np.float32(1.7*p.gaze - .65*p.turn),
                     yy[:lid.height]-mask*np.float32(2*p.gaze_y), cv2.INTER_LINEAR))
             height = lid.height if closed else max(4, round(lid.height * (1-blink*.9)))
             if height != lid.height:
