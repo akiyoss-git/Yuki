@@ -86,9 +86,9 @@ def test_render_gaze_and_blush():
     from ui.rig import Rig, Pose
 
     rig = Rig(Path(__file__).resolve().parents[1] / "assets" / "build-a-girl")
-    pose = Pose(gaze=np.float64(2.), gaze_y=np.float64(-.7))
+    pose = Pose(gaze=np.float64(2.), gaze_y=np.float64(-.7), turn=np.float64(.25))
     left = np.asarray(rig.render(0, pose, "neutral"))
-    right = np.asarray(rig.render(.04, Pose(gaze=-2.), "neutral"))
+    right = np.asarray(rig.render(.04, Pose(gaze=-2., turn=.25), "neutral"))
     assert np.any(left != right)
     assert np.array_equal(left[:135], right[:135])
     rig.render(.08, pose, "embarrassed")
@@ -176,15 +176,20 @@ def test_turn_projects_chin_ears_and_hair_at_different_depths(turn):
     chin = shift(turned, 285, 407)
     ear = shift(turned, 285-94*np.sign(turn), 330)
     back = shift(turned, 285+123*np.sign(turn), 308)
-    assert 20 < nose/turn < 33
-    assert abs(nose-chin) < 2
+    # Кончик носа выступает, рот лежит между ним и подбородком.
+    mouth = shift(turned, 285, 377)
+    assert 23 < chin/turn < mouth/turn < nose/turn < 36
+    assert 5 < (nose-chin)/turn < 9
     assert back/turn < 0 < ear/turn < nose/turn
     assert shift(hair, 285, 275)/turn > nose/turn
-    np.testing.assert_allclose(turned[:,:,1], front[:,:,1])
-    # Не допускаем сильной асимметрии глаз при повороте.
+    # Высота на дальней стороне уменьшается, как и ширина.
+    near, far = (17,24) if turn > 0 else (24,17)
+    span = turned[31,:,1]-turned[27,:,1]
+    assert span[near] < span[far]
     widths = [30 + shift(turned, x+15, 319)-shift(turned, x-15, 319)
               for x in (239, 331)]
-    assert min(widths) > 22 and max(widths) < 36
+    assert min(widths) > 20 and max(widths) < 35
+    assert 8 < (widths[0]-widths[1])/turn < 14
 
 
 def test_hair_lags_then_settles():

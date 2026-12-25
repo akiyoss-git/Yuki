@@ -44,6 +44,9 @@ class HeadMesh:
         crown = ramp((Y-135)/110)
         self.skull = np.interp(radius, [0, 30, 60, 82, 100, 126],
                                [78, 76, 70, 40, 10, -16])*crown
+        # Нос выступает над щекой, нижняя челюсть уходит назад.
+        self.skull += 14*np.exp(-((X-285)/19)**2-((Y-346)/17)**2)
+        self.skull -= 9*ramp((Y-367)/40)*ramp((84-radius)/56)
         self.fringe = np.interp(radius, [0, 30, 65, 92, 110],
                                 [96, 93, 79, 48, 23])*crown
         self.weight = ramp((Y-106)/60)*ramp((440-Y)/18)*ramp((260-radius)/85)
@@ -52,14 +55,23 @@ class HeadMesh:
         self.chin = ramp((Y-381)/30)*ramp((430-Y)/16)*ramp((55-abs(X-285))/37)
         self.gpu = None
 
+    def camera(self, depth, angle):
+        # Исходные текстуры уже нарисованы в перспективе анфаса.
+        # Деление на исходный масштаб сохраняет их при нулевом угле.
+        x = X-285
+        z = depth*np.cos(angle)-x*np.sin(angle)
+        ratio = (500.-depth)/(500.-z)
+        px = (x*np.cos(angle)+depth*np.sin(angle))*ratio
+        py = (Y-318)*(ratio-1)
+        return X+(px-x)*self.weight, Y+py*self.weight
+
     def project(self, depth, angle):
-        # Ортографическая проекция поворота вокруг вертикальной оси.
+        dest, vertical = self.camera(depth, angle)
         # Для обратной выборки текстуры обращаем монотонные сечения по X.
-        dest = 285 + (X-285)*np.cos(angle) + depth*np.sin(angle)
         uv = GRID.copy()
         for row, projected in enumerate(dest):
             uv[row,:,0] = np.interp(X[row], projected, X[row])
-        uv[:,:,0] = X + (uv[:,:,0]-X)*self.weight
+            uv[row,:,1] -= np.interp(X[row], projected, vertical[row]-Y[row])
         return uv
 
     def coordinates(self, p):
@@ -81,10 +93,12 @@ class HeadMesh:
         src = np.asarray(image)
         layers = []
         for depth in (self.skull, self.fringe):
-            delta = self.weight*((X-285)*(np.cos(angle)-1) + depth*np.sin(angle))
+            tx, ty = self.camera(depth, angle)
+            delta = tx-X
             shift = cv2.remap(delta.astype(np.float32), xx/14, yy/11, cv2.INTER_LINEAR)
             u = 610 + (sign*(xx-285+shift)+8)/(.267 - .024*ramp((285-yy)/90))
-            v = 116 + (yy-136)/.28
+            sy = cv2.remap((ty-Y).astype(np.float32), xx/14, yy/11, cv2.INTER_LINEAR)
+            v = 116 + (yy+sy-136)/.28
             layers.append(cv2.remap(src, u, v, cv2.INTER_LINEAR))
         base, fringe = layers
         # Маска волос закрывает глаза и оправу только там, где проходит чёлка.
@@ -148,7 +162,6 @@ class GLMesh:
             #version 330
             uniform sampler2D base;
             uniform sampler2D hair;
-            uniform sampler2D glasses;
             uniform sampler2D expression;
             uniform sampler2D blush;
             uniform sampler2D sideBase;
@@ -172,13 +185,12 @@ class GLMesh:
                     vec4 tint = texture(blush,uv);
                     tint.a *= warmth;
                     color = over(color,tint);
-                    color = over(color,texture(glasses,uv));
                     color = mix(over(color,texture(hair,strands)),
                                 over(color,texture(sideHair,strands)),turnMix);
                 }
             }
         """)
-        for i, key in enumerate(('base','hair','glasses','expression','blush','sideBase','sideHair')):
+        for i, key in enumerate(('base','hair','expression','blush','sideBase','sideHair')):
             prog[key].value = i
         self.layers = {}
         self.canvas = c.texture((574,640), 4)
@@ -257,12 +269,11 @@ class GLMesh:
             self.bind('base', rig.base, 0)
             side, amount = rig.view(pose)
             self.program['turnMix'].value = amount
-            self.bind(('base',side), rig.views[side][0], 5)
-            self.bind(('hair',side), rig.views[side][1], 6)
+            self.bind(('base',side), rig.views[side][0], 4)
+            self.bind(('hair',side), rig.views[side][1], 5)
             self.bind('hair', rig.hair, 1)
-            self.bind('glasses', rig.glasses, 2)
-            self.bind('expression', face, 3)
-            self.bind('deep' if tint is rig.deep else 'blush', tint, 4)
+            self.bind('expression', face, 2)
+            self.bind('deep' if tint is rig.deep else 'blush', tint, 3)
             self.place(rig.base, pose.matrix())
             self.vao.render()
             self.program['head'].value = False
