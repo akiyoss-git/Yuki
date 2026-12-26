@@ -212,7 +212,7 @@ def test_gpu_matches_cpu_and_reuses_layers():
     if gpu.mesh.gpu is None:
         pytest.skip("OpenGL 3.3 unavailable")
     try:
-        for i, turn in enumerate((-1., 0., 1., 1., -.7)):
+        for i, turn in enumerate((-1., 0., 1., 1., -.7, .5, 0., -.2, 1., .8, .9, 1., 1.)):
             pose = Pose(turn=turn, pitch=.42, roll=3., jaw=.6, locks=(4., -3., 1.))
             args = (i*.12, pose, "love", ("left_towards",), "very shy", True)
             ref, actual = (np.array(r.render(*args), dtype=float) for r in (cpu, gpu))
@@ -230,56 +230,48 @@ def test_gpu_matches_cpu_and_reuses_layers():
         gpu.mesh.close()
 
 
-@pytest.mark.parametrize("side,sign", [("right",-1), ("left",1)])
-@pytest.mark.parametrize("kind", ["towards", "to_face"])
-def test_arm_frames_and_joint_continuity(side, sign, kind):
-    from ui.arms import ArmRig
-    from ui.rig import Pose
-    rig = ArmRig()
-    phases = set()
-    for _ in range(22):
-        sleeves, layers = rig.pose(1/30, (side+"_"+kind,), Pose(), np.eye(2, 3))
-        name, palm = layers[-1]
-        phases.add(int(name.split("_")[-2]))
-        assert name.endswith("_palm")
-        assert np.linalg.norm(palm[:,0]) == pytest.approx(1.08*np.linalg.norm(palm[:,1]))
-        if len(layers) == 2:
-            forearm = layers[0][1]
-            sleeve = dict(sleeves)[side+"_sleeve"]
-            f = rig.lift[side]
-            lift = 9*f*f*(3-2*f) if kind == "to_face" else 0.
-            np.testing.assert_allclose(forearm @ (165.,204.,1.),
-                                       sleeve @ (282.5+sign*118,654.-lift,1.))
-            np.testing.assert_allclose(palm @ (165.,216.,1.), forearm @ (165.,0.,1.))
-    assert phases == set(range(8))
-    for _ in range(22):
-        _, layers = rig.pose(1/30, (), Pose(), np.eye(2,3))
-    assert not layers
+@pytest.fixture(scope="module")
+def body_rig():
+    from pathlib import Path
+    from ui.rig import Rig
+    return Rig(Path(__file__).resolve().parents[1] / "assets" / "build-a-girl").arm_rig
 
 
-def test_switch_gesture_never_doubles_hand():
-    from ui.arms import ArmRig
-    from ui.rig import Pose
-    rig = ArmRig()
-    for goal in ["left_towards"]*20 + ["left_to_face"]*42:
-        _, layers = rig.pose(1/30, (goal,), Pose(), np.eye(2,3))
-        assert sum(name.endswith("_palm") for name, _ in layers) <= 1
-    assert layers[-1][0] == "left_to_face_7_palm"
+@pytest.mark.parametrize("side,index", [("right", 0), ("left", 1)])
+@pytest.mark.parametrize("kind,end", [("towards", 19), ("to_face", 14)])
+def test_arm_frames_and_return(body_rig, side, index, kind, end):
+    body_rig.phase = [0., 0.]
+    for hands, expected in [((side+"_"+kind,), range(end+1)), ((), range(end,-1,-1))]:
+        phases = [round(body_rig.phase[index])]
+        for _ in range(30):
+            key = body_rig.pose(1/30, hands)
+            assert key[1-index] == 0
+            if key[index] != phases[-1]:
+                phases.append(key[index])
+        assert phases == list(expected)
 
 
-@pytest.mark.parametrize("kind", ["towards", "to_face"])
-def test_wrist_enters_gradually_along_arc(kind):
-    from ui.arms import ArmRig
-    from ui.rig import Pose
-    rig = ArmRig()
-    points = []
-    for _ in range(20):
-        _, layers = rig.pose(1/30, ("left_"+kind,), Pose(), np.eye(2, 3))
-        points.append(layers[-1][1] @ (165.,216.,1.))
-    x, y = np.array(points).T
-    assert y[0] > 690 and y[-1] < 560
-    assert x.max() > max(x[0],x[-1]) + 15
-    assert np.abs(np.diff(y)).max() < 23
+def test_switch_gesture_uses_same_sequence(body_rig):
+    body_rig.phase = [0., 0.]
+    for goal in ["left_towards"]*30 + ["left_to_face"]*30:
+        previous = round(body_rig.phase[1])
+        right, left = body_rig.pose(1/30, (goal,))
+        assert not right and abs(left-previous) <= 1
+    assert left == 14
+
+
+@pytest.mark.parametrize("key", [(19, 0), (0, 19), (14, 19)])
+def test_whole_pose_has_connected_silhouette(body_rig, key):
+    import cv2
+    body = np.asarray(body_rig.frame(*key))
+    _, _, stats, _ = cv2.connectedComponentsWithStats((body[...,3] > 128).astype("uint8"))
+    assert sum(stats[1:, cv2.CC_STAT_AREA] > 100) == 1
+    for phase, half in zip(key, np.split(body[:135], 2, axis=1)):
+        r, g, b, a = half.astype(np.int16).transpose(2,0,1)
+        skin = (r-b > 25) & (a > 128)
+        skin[:, -65:] = False
+        skin[:, :65] = False
+        assert (np.count_nonzero(skin) > 200) == bool(phase)
 
 
 def test_drawn_turns_and_neutral_reference():

@@ -6,7 +6,7 @@ from math import sin, cos, pi, exp
 import cv2
 import numpy as np
 from PIL import Image, ImageDraw
-from ui.arms import ArmRig, load_gestures, split_sleeves
+from ui.arms import ArmRig
 from ui.mesh import HeadMesh, Locks, pair
 
 
@@ -71,18 +71,18 @@ class Gestures:
     def sample(self, t, pose, level, emotion, word=False):
         if level > .12:
             self.voiced = t
-        if t-self.started > 1.45 and (word or level > .26 >= self.previous):
+        if t-self.started > 1.75 and (word or level > .26 >= self.previous):
             self.side = "right" if self.side == "left" else "left"
             reflective = emotion in ("confused", "sad", "embarrassed", "nervous", "love")
             self.hand = self.side + ("_to_face" if reflective else "_towards")
             self.started = self.voiced = t
         self.previous = level
         age = t-self.started
-        if not self.hand or age > 1.24 or (age > .72 and t-self.voiced > .34):
+        if not self.hand or age > .94 or (age > .72 and t-self.voiced > .34):
             self.hand = None
             pose.gesture = 0.
             return ()
-        pose.gesture = smooth(age/.56)*(1-smooth((age-.68)/.56))*(.8+.35*pose.accent)
+        pose.gesture = smooth(age/.63)*(1-smooth((age-.78)/.73))*(.8+.35*pose.accent)
         return (self.hand,)
 
 
@@ -234,15 +234,13 @@ class Rig:
         self.torso, self.nape = self.portrait.torso, self.portrait.nape
         self.blush = read("shyness_marks/shy").crop((0,0,574,440))
         self.deep = read("shyness_marks/very_shy").crop((0,0,574,440))
-        self.arms = load_gestures(path)
         self.mouths = {}
         for key in sorted({part for group in FEATURES.values() for part in group}):
             face = read("eyes/"+key)
             self.mouths[key] = face.crop((250,355,320,405))
         self.last_face = None
         self.face_since = 0
-        self.arms.update(split_sleeves(self.torso))
-        self.arm_rig = ArmRig()
+        self.arm_rig = ArmRig(path, self.torso)
         self.last_render = None
         self.flush = 0.
 
@@ -310,10 +308,12 @@ class Rig:
         warm = shy != "not shy" or emotion in ("love","embarrassed")
         self.flush += (float(warm)-self.flush)*(1-exp(-dt*(5 if warm else 3)))
         tint = self.deep if shy == "very shy" else self.blush
-        sleeves, arms = self.arm_rig.pose(dt, hands, p, torso_matrix)
+        key = self.arm_rig.pose(dt, hands)
+        body = self.arm_rig.frame(*key)
+        torso_matrix[:,2] += 64*(np.array([0.,1.])-torso_matrix[:,1])
         if self.mesh.gpu is not None:
             try:
-                return self.mesh.gpu.draw(self, p, face, tint, torso_matrix, sleeves, arms)
+                return self.mesh.gpu.draw(self, p, face, tint, torso_matrix, key, body)
             except Exception:
                 logging.getLogger(__name__).exception("Переход на CPU")
                 self.mesh.close()
@@ -321,9 +321,7 @@ class Rig:
         a,b,amount = pair(p.turn)
         back = Image.blend(self.portrait.backs[a],self.portrait.backs[b],amount)
         frame.alpha_composite(transform(self.mesh.render(back, None, p), p.matrix()))
-        for name, matrix in sleeves:
-            frame.alpha_composite(transform(self.arms[name], matrix, frame.size))
-        frame.alpha_composite(transform(self.torso, torso_matrix), (0,384))
+        frame.alpha_composite(transform(body, torso_matrix), (0,320))
         a,b,amount = pair(p.turn)
         head = Image.blend(self.portrait.cels[a], self.portrait.cels[b], amount)
         hair = self.hair
@@ -334,8 +332,9 @@ class Rig:
             head.alpha_composite(tint)
         head = self.mesh.render(head, hair, p)
         frame.alpha_composite(transform(head, p.matrix()))
-        for name, matrix in arms:
-            frame.alpha_composite(transform(self.arms[name], matrix, frame.size))
+        if max(key) >= 13:
+            front = self.arm_rig.foreground(body)
+            frame.alpha_composite(transform(front, torso_matrix), (0,320))
         result = cv2.resize(np.asarray(frame),(287,320),interpolation=cv2.INTER_AREA)
         result[:,:,3] = np.where(result[:,:,3]>115,255,0)
         return Image.fromarray(result)

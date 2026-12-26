@@ -263,7 +263,7 @@ class GLMesh:
         self.program['rowX'].value = (x[0]*w, x[1]*h, x[2])
         self.program['rowY'].value = (y[0]*w, y[1]*h, y[2]+top)
 
-    def draw(self, rig, pose, face, tint, torso, sleeves, arms):
+    def draw(self, rig, pose, face, tint, torso, key, body):
         import moderngl as gl
         a, b = rig.mesh.coordinates(pose)
         c = self.ctx
@@ -284,12 +284,12 @@ class GLMesh:
             self.place(rig.nape, pose.matrix())
             self.vao.render()
             self.program['back'].value = False
-            for name, matrix in sleeves:
-                self.bind(name, rig.arms[name], 0)
-                self.place(rig.arms[name], matrix)
-                self.flat.render(gl.TRIANGLE_STRIP)
-            self.bind('torso', rig.torso, 0)
-            self.place(rig.torso, torso, 384)
+            changed = getattr(self, 'body_key', None) != key
+            if changed and 'torso' in self.layers:
+                self.layers['torso'].write(body.tobytes())
+            self.body_key = key
+            self.bind('torso', body, 0)
+            self.place(body, torso, 320)
             self.flat.render(gl.TRIANGLE_STRIP)
             self.program['head'].value = True
             self.program['warmth'].value = rig.flush
@@ -303,9 +303,13 @@ class GLMesh:
             self.place(rig.base, pose.matrix())
             self.vao.render()
             self.program['head'].value = False
-            for name, matrix in arms:
-                self.bind(name, rig.arms[name], 0)
-                self.place(rig.arms[name], matrix)
+            if max(key) >= 13:
+                if changed:
+                    self.front = rig.arm_rig.foreground(body)
+                    if 'front' in self.layers:
+                        self.layers['front'].write(self.front.tobytes())
+                self.bind('front', self.front, 0)
+                self.place(self.front, torso, 320)
                 self.flat.render(gl.TRIANGLE_STRIP)
             c.disable(gl.BLEND)
             self.output.use()
