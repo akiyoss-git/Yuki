@@ -3,7 +3,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from ui.idle_actions import FPS, HOLDS, SIZE, IdleActions
+from ui.idle_actions import FPS, HOLDS, SIZE, STEPS, IdleActions, _PortraitFit, _image
 
 
 @pytest.fixture(scope="module")
@@ -39,6 +39,29 @@ def test_complete_action_and_return(actions, name, count):
     for i in range(count):
         assert actions.sample(end+i/FPS, True)[0] is frames[-1-i]
     assert actions.sample(end+count/FPS+.4, True) is None
+
+
+def test_portrait_stays_aligned(actions):
+    fit = _PortraitFit(Path(__file__).resolve().parents[1]/"assets"/"build-a-girl")
+    portrait = np.asarray(_image(fit.base))
+    for name, clip in actions.clips.items():
+        frames = clip.result()
+        np.testing.assert_array_equal(frames[0], portrait)
+        assert not np.array_equal(np.asarray(frames[-1])[260:290, 115:145],
+                                  portrait[260:290, 115:145])
+        for i, frame in enumerate(frames):
+            pixels = np.asarray(frame)
+            reference = np.asarray(_image(fit.move(fit.base, name, i/STEPS)))
+            # Both hands cross the shirt during the stretch.
+            visible = slice(137, 144) if name == "stretch" else slice(95, 134)
+            np.testing.assert_array_equal(pixels[286:315, visible],
+                                          reference[286:315, visible])
+            if frame is frames[-1]:
+                np.testing.assert_array_equal(pixels[286:315, 95:145],
+                                              reference[286:315, 95:145])
+            if name == "adjust":
+                np.testing.assert_array_equal(pixels[185:207, 100:169],
+                                              reference[185:207, 100:169])
 
 
 def test_speech_interrupts_and_prevents_immediate_restart(actions):
