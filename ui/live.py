@@ -91,8 +91,8 @@ class Animator:
             hands = self.gestures.sample(t, pose, level, app._current_emotion, word)
         else:
             pose.gesture = 0.
-            if self.gestures.hand:
-                self.gestures = type(self.gestures)()
+            self.gestures.hand = None
+            self.gestures.previous = 0.
         img = self.rig.render(t, pose, app._current_emotion, hands, app._current_shy, speaking)
         # Обновляем невидимый буфер, затем меняем кадр на холсте.
         if len(self.buffers) < 2:

@@ -71,14 +71,14 @@ class Gestures:
     def sample(self, t, pose, level, emotion, word=False):
         if level > .12:
             self.voiced = t
-        if t-self.started > 1.75 and (word or level > .26 >= self.previous):
+        if t-self.started > 4.2 and ((word and level > .12) or level > .38 >= self.previous):
             self.side = "right" if self.side == "left" else "left"
             reflective = emotion in ("confused", "sad", "embarrassed", "nervous", "love")
             self.hand = self.side + ("_to_face" if reflective else "_towards")
             self.started = self.voiced = t
         self.previous = level
         age = t-self.started
-        if not self.hand or age > .94 or (age > .72 and t-self.voiced > .34):
+        if not self.hand or age > 1.32 or (age > .68 and t-self.voiced > .34):
             self.hand = None
             pose.gesture = 0.
             return ()
@@ -308,7 +308,7 @@ class Rig:
         warm = shy != "not shy" or emotion in ("love","embarrassed")
         self.flush += (float(warm)-self.flush)*(1-exp(-dt*(5 if warm else 3)))
         tint = self.deep if shy == "very shy" else self.blush
-        key = self.arm_rig.pose(dt, hands)
+        key = self.arm_rig.pose(dt, hands, speaking)
         body = self.arm_rig.frame(*key)
         torso_matrix[:,2] += 64*(np.array([0.,1.])-torso_matrix[:,1])
         if self.mesh.gpu is not None:

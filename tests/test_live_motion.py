@@ -135,11 +135,12 @@ def test_gesture_alternation_pause_and_mood():
     from ui.rig import Gestures, Pose
     g, p = Gestures(), Pose()
     assert not g.sample(0, p, 0, "neutral")
-    assert g.sample(.1, p, .1, "neutral", True) == ("right_towards",)
+    assert g.sample(.1, p, .2, "neutral", True) == ("right_towards",)
     assert g.sample(.4, p, .6, "neutral", True) == ("right_towards",)
     assert p.gesture > .35
     assert not g.sample(.9, p, 0, "neutral")
-    assert g.sample(2., p, .5, "confused") == ("left_to_face",)
+    assert not g.sample(2., p, .5, "confused")
+    assert g.sample(4.5, p, .5, "confused", True) == ("left_to_face",)
 
 
 def test_mesh_anchors_neck_and_never_folds():
@@ -243,18 +244,21 @@ def test_arm_frames_and_return(body_rig, side, index, kind, end):
     body_rig.phase = [0., 0.]
     for hands, expected in [((side+"_"+kind,), range(end+1)), ((), range(end,-1,-1))]:
         phases = [round(body_rig.phase[index])]
-        for _ in range(30):
+        for _ in range(75):
             key = body_rig.pose(1/30, hands)
             assert key[1-index] == 0
             if key[index] != phases[-1]:
                 phases.append(key[index])
-        assert phases == list(expected)
+        assert phases[-1] == expected[-1]
+        steps = np.diff(phases)*expected.step
+        assert np.all((steps > 0) & (steps <= .75))
+        assert any(p % 1 for p in phases)
 
 
 def test_switch_gesture_uses_same_sequence(body_rig):
     body_rig.phase = [0., 0.]
-    for goal in ["left_towards"]*30 + ["left_to_face"]*30:
-        previous = round(body_rig.phase[1])
+    for goal in ["left_towards"]*75 + ["left_to_face"]*75:
+        previous = body_rig.phase[1]
         right, left = body_rig.pose(1/30, (goal,))
         assert not right and abs(left-previous) <= 1
     assert left == 14
@@ -316,3 +320,15 @@ def test_blink_hides_both_drawn_irises_throughout_turn():
                 r, g, b = patch[..., 0], patch[..., 1], patch[..., 2]
                 visible = np.count_nonzero((r-g > 60) & (b-g > 20))
                 assert (visible < 10 if lids else visible > 100), (key, x, lids)
+
+
+def test_speech_gestures_stay_low_and_release_after_interruption(body_rig):
+    body_rig.phase = [0., 0.]
+    for duration in (18, 60):
+        up = [body_rig.pose(1/30, ("left_towards",), speaking=True)[1]
+              for _ in range(duration)]
+        down = [body_rig.pose(1/30, (), speaking=False)[1] for _ in range(45)]
+        assert 6 < max(up) <= 10
+        assert down[-1] == 0
+        assert np.max(np.abs(np.diff(up+down))) <= .75
+        assert np.all(np.diff(down) <= 0)
