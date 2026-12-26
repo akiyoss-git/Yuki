@@ -69,3 +69,32 @@ models/
 # OS
 .DS_Store
 Thumbs.db
+
+# Local animation previews and rig checks
+/Yuki-*.mp4
+/Yuki-*.png
+/arms-check.png
+/contact_eyes.png
+/contact_new.png
+/cpucheck.png
+/emotioncheck.png
+/extratips.png
+/eye-check.png
+/inspect.png
+/keys.png
+/match.png
+/mesh-layers.png
+/mid.png
+/rig-arms.png
+/sequence.png
+/tips.png
+/tips2.png
+/tips3.png
+/turn-after.png
+/turn-before.png
+/uv.png
+/yaw.png
+/yuki_happy.png
+/yuki_neutral.png
+/assets/build-a-girl/eyes/new_raw/*.launch.txt
+/assets/build-a-girl/eyes/new_raw/*.watch.txt
