@@ -302,3 +302,25 @@ def test_drawn_turns_and_neutral_reference():
     solid = ref[:,:,3]>250
     assert np.abs(ref.astype(float)-rendered)[solid].mean() < 7
     assert (rendered[:,:,3][solid] > 128).mean() > .99
+
+
+
+def test_blink_hides_both_drawn_irises_throughout_turn():
+    from pathlib import Path
+    from PIL import Image
+    from ui.rig import Rig, Pose
+
+    rig = Rig(Path(__file__).resolve().parents[1] / "assets" / "build-a-girl")
+    portrait = rig.portrait
+    assert set(portrait.centers) == set(range(-8, 9))
+    for key, centers in portrait.centers.items():
+        frame = portrait.cels[key].crop((190, 240, 380, 406))
+        for lids in (0, 1):
+            face = rig._face("happy", Pose(turn=key/8, lids=lids), False)
+            pixels = np.asarray(Image.alpha_composite(frame, face), dtype=np.int16)
+            # Pink iris below the glasses rim must disappear under the lid.
+            for x in centers:
+                patch = pixels[76:91, round(x)-12:round(x)+12]
+                r, g, b = patch[..., 0], patch[..., 1], patch[..., 2]
+                visible = np.count_nonzero((r-g > 60) & (b-g > 20))
+                assert (visible < 10 if lids else visible > 100), (key, x, lids)

@@ -15,29 +15,6 @@ def sample(src, u, v):
     return cv2.remap(src, u.astype(np.float32), v.astype(np.float32), cv2.INTER_LINEAR)
 
 
-def eyes(path):
-    sheet = read(path, "studio_eyes")
-    atlas = {}
-    specs = [("neutral", 139, 45), ("happy", 136, 38),
-             ("annoyed", 145, 30), ("angry", 139, 36),
-             ("sleepy", 151, 24), ("surprised", 123, 51),
-             ("blink", 153, 17), ("smile", 130, 19)]
-    for i, (name, _, height) in enumerate(specs):
-        top = (i//2)*256
-        strip = Image.new("RGBA", (180,62))
-        for eye in (0,1):
-            left = (2*(i%2)+eye)*384
-            tile = sheet[top:top+256,left:left+384]
-            y, x = np.where(tile[:,:,3]>145)
-            bounds = (max(0,x.min()-5), max(0,y.min()-4), min(384,x.max()+6), min(256,y.max()+5))
-            part = Image.fromarray(tile).crop(bounds).resize((60,height), Image.Resampling.LANCZOS)
-            strip.alpha_composite(part, (15+90*eye, 31-height//2+(3 if i in (4,6,7) else 0)))
-        atlas[name] = strip, 283
-    atlas["deadpan"] = atlas["annoyed"]
-    return atlas
-
-
-
 # Один масштаб для всей фигуры. В координатах UV на лицо приходится
 # область (190,240)-(380,406). Переносица по центру в точке x=285.
 SCALE = 509/1322
@@ -126,61 +103,84 @@ class Portrait:
         x,y = np.indices((166,190),dtype=np.float32)[::-1]
         self.x, self.y = x,y
         dx = abs(x-95)
-        # Верхний ободок линз проходит поверх радужек.
-        line = np.interp(dx,[0,9,16,25,39,50,62,70,78],
-                        [86,86,80,76,72,71,72,74,78])
-        self.rim = (np.abs(y-line)<2.05) & (dx<78)
-        self.iris = ramp((25-abs(dx-43))/11)*ramp((y-59)/10)*ramp((94-y)/8)
-        self.iris[self.rim]=0
-        self.iris = self.iris.astype(np.float32)
-        self.eye_area = ramp((1.18-((dx-44)/30)**2-((y-73)/24)**2)*5)
-        self.eye_area[self.rim]=0
-        self.brow_area = ramp((1-((dx-45)/27)**2-((y-36)/10)**2)*4)
-        self.lips = (dx<11)&(abs(y-139)<4)
+        # Координаты в UV головы. Для каждого поворота запоминаем реальный
+        # центр радужки, а не центр прямоугольника, содержащего глаз.
+        self.patches = {}
+        self.bangs = {}
+        self.centers = {}
+        for key, cel in self.cels.items():
+            patch = np.asarray(cel.crop((190,240,380,406)))
+            self.patches[key] = patch
+            red,green,blue = patch[:,:,:3].astype(np.float32).transpose(2,0,1)
+            self.bangs[key] = ramp((blue-green-5)/10)*ramp((61-y)/10)*ramp((green-50)/64)
+            iris = np.maximum(0,red-green-48)*((blue-green)>20)*(y>71)*(y<92)
+            self.centers[key] = np.array([
+                (x*weights).sum()/max(1.,weights.sum()) if weights.sum()>0 else center
+                for center in (52,138) for weights in [iris*(abs(x-center)<20)]])
+        self.lips = (dx<12)&(abs(y-139)<5)
         plate = read(path, "skin_light")
         self.skin = sample(plate,611+(x-95)*4.65, 855+(y-111)*4.7)
         self.skin[:,:,3] = 255
         self.shadow = ((ramp((dx-29)/42)*ramp((78-dx)/9)*ramp((y-42)/35)
                         *ramp((147-y)/28))*78).astype(np.float32)
 
-    def compose(self, features, pose, eye, brow, mouth, speaking, wink=False):
-        # В покое исходный рисунок проходит без перерисовки черт лица.
-        x,y = self.x,self.y
+    def compose(self, features, pose, eye, brow, mouth, speaking, emotion):
         from ui.mesh import pair
         a,b,f = pair(pose.turn)
-        pixels = np.asarray(Image.blend(self.cels[a].crop((190,240,380,406)),
-                                        self.cels[b].crop((190,240,380,406)), f)).copy()
-        # Маска кожи оставляет чёлку перед бровями даже при подмигивании.
-        bangs = (y<56) & (pixels[:,:,2].astype(float) > pixels[:,:,1]+5.)
-        pixels = cv2.remap(pixels,x-self.iris*np.float32(1.7*pose.gaze-.65*pose.turn),
-                           y-self.iris*np.float32(1.8*pose.gaze_y),cv2.INTER_LINEAR)
-        # Внешняя часть головы принадлежит рисунку целиком.
-        pixels[:,:,3] = 0
-        pixels[:,:,3] = (self.iris*255).astype(np.uint8)
-        def cover(weights):
-            region = weights>0
-            pixels[region,:3] = self.skin[region,:3]
-            pixels[region,3] = (weights[region]*255).astype(np.uint8)
+        x,y = self.x,self.y
+        pixels = cv2.addWeighted(self.patches[a],1-f,self.patches[b],f,0)
+        centers = self.centers[a]*(1-f)+self.centers[b]*f
+        side = np.where(x<95,-1.,1.).astype(np.float32)
+        cx = np.where(x<95,centers[0],centers[1]).astype(np.float32)
+        u = x-cx
+        outer = side*u
+        # Оправа остаётся перед глазами. Внешняя линза уходит к виску.
+        rim = 70.5 + .008*(u-3*side)**2
+        bangs = (1-f)*self.bangs[a]+f*self.bangs[b]
+        lens = ramp((34-abs(u))/9)*ramp((y-43-.009*u*u)/10)*ramp((99-y)/8)
+        lens *= 1-bangs
+        iris = ramp((21-abs(u))/8)*ramp((y-59)/10)*ramp((94-y)/8)
+        blink = max(pose.lids, float(eye=="blink"))
+        lids = np.full_like(x,blink)
+        if emotion=="wink":
+            lids[:,95:] = 1.
+        # Небольшая мимика меняет раскрытие век и наклон бровей без
+        # замены рисунка радужки, ресниц или линз.
+        squeeze = {"happy":.14, "angry":.18, "annoyed":.25, "deadpan":.25,
+                   "sleepy":.42, "surprised":-.12}.get(eye,0.)
+        closure = squeeze + (1-squeeze)*lids
+        arch = {"angry":-.16, "annoyed":-.1, "surprised":.0}.get(brow,0.)
+        lift = {"surprised":-5., "happy":-2., "angry":3.}.get(brow,0.)
+        if emotion in ("sad","nervous","crying","scared"):
+            arch = .16
+        brows = ramp((19-abs(y-34))/11)*ramp((32-abs(u))/13)
+        px = x-iris*np.float32(1.35*pose.gaze-.55*pose.turn)
+        py = y-iris*np.float32(1.5*pose.gaze_y)
+        py -= brows*(lift+arch*outer+1.5*pose.brow)
+        scale = np.maximum(.09,1-closure)
+        sy = 81 + (py-81)/scale
+        py += lens*(np.clip(sy,44,98)-py)
+        result = sample(pixels,px,py)
+        cover = np.clip((closure-.15)*2,0,1)*lens*ramp((abs(sy-74)-17)/6)
+        cover = np.maximum(cover,ramp((lids-.72)/.18)*lens)
+        result = result.astype(np.float32)
+        result += (self.skin-result)*cover[:,:,None]
+        # Контур закрытого века и верхняя дужка линзы.
+        curve = 81 + (.010 if emotion in ("happy","laughing","pleased") else -.009)*u*u
+        lash = ramp((lids-.68)/.2)*ramp((24-abs(u))/6)*ramp((2.3-abs(y-curve))/1.3)
+        result[:,:,:3] += (np.array([53,22,44])-result[:,:,:3])*lash[:,:,None]
+        movement = np.maximum(np.clip(abs(closure)*3,0,1),iris*.6)
+        original = ramp((2.3-abs(y-rim))/1.4)*ramp((140-pixels[:,:,1].astype(float))/60)
+        result += (pixels-result)*(original*lens)[:,:,None]
+        frame = ramp((1.65-abs(y-rim))/1.15)*lens*movement*(1-original)
+        result[:,:,:3] += (np.array([66,31,53])-result[:,:,:3])*frame[:,:,None]
+        result[:,:,3] = 255*np.maximum(lens,brows*(1-bangs))
         overlay = np.asarray(features).copy()
-        if eye == "neutral" and pose.lids < .04:
-            if wink:
-                overlay[46:110,:95]=0
-                cover(self.eye_area*(x>95))
-            else:
-                overlay[46:110]=0
-        else:
-            cover(self.eye_area)
-        if brow == "neutral" and abs(pose.brow)<1.:
-            overlay[:46]=0
-        else:
-            cover(self.brow_area)
-        if mouth == "neutral" and (not speaking or (pose.jaw < .055 and pose.viseme != 21)):
+        if mouth=="neutral" and (not speaking or (pose.jaw < .055 and pose.viseme != 21)):
             overlay[110:]=0
         else:
-            pixels[self.lips] = self.skin[self.lips]
-        overlay[self.rim | bangs]=0
-        pixels[bangs,3] = 0
-        layer = Image.fromarray(pixels)
+            result[self.lips] = self.skin[self.lips]
+        layer = Image.fromarray(result.astype(np.uint8))
         layer.alpha_composite(Image.fromarray(overlay))
         turn = float(pose.turn)
         if abs(turn)>.01:

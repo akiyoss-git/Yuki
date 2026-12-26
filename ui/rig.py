@@ -235,65 +235,20 @@ class Rig:
         self.blush = read("shyness_marks/shy").crop((0,0,574,440))
         self.deep = read("shyness_marks/very_shy").crop((0,0,574,440))
         self.arms = load_gestures(path)
-        self.eyes, self.brows, self.mouths = {}, {}, {}
+        self.mouths = {}
         for key in sorted({part for group in FEATURES.values() for part in group}):
             face = read("eyes/"+key)
-            edge = {"angry":295, "annoyed":291, "surprised":283}.get(key,291)
-            self.brows[key] = face.crop((195,245,375,edge))
-            self.eyes[key] = (face.crop((195,edge,375,345)), edge)
             self.mouths[key] = face.crop((250,355,320,405))
-        self.eyes.update(studio.eyes(path))
         self.last_face = None
         self.face_since = 0
         self.arms.update(split_sleeves(self.torso))
         self.arm_rig = ArmRig()
         self.last_render = None
         self.flush = 0.
-        # Неподвижный контур глаза. Максимальное смещение в зоне радужки.
-        yy, xx = np.indices((62, 90), dtype=np.float32)
-        self.eye_grid = xx, yy
-        self.eye_masks = {}
-        for key, (strip, edge) in self.eyes.items():
-            for lo, center in ((0,45), (90,48)):
-                pixels = np.asarray(strip)[:, lo:lo+90]
-                inside = ((pixels[:,:,3] > 170) & (pixels[:,:,:3].max(axis=2) > 31))
-                dist = cv2.distanceTransform(inside.astype(np.uint8), cv2.DIST_L2, 3)
-                self.eye_masks[key, lo] = np.minimum(dist/5, 1.) * np.clip(
-                    (25-abs(xx[:strip.height]-center))/11, 0, 1)
 
     def _face(self, emotion, p, speaking):
         eye, brow, mouth = FEATURES.get(emotion, FEATURES["neutral"])
         face = Image.new("RGBA", (190, 166))
-        for side in (-1, 1):
-            lo = 0 if side < 0 else 90
-            strip = self.brows[brow]
-            eyebrow = strip.crop((lo,0,lo+90,strip.height))
-            tilt = 0
-            if emotion in ("sad","crying","nervous","scared"):
-                tilt = -side*16
-            elif emotion == "confused" and side == 1:
-                tilt = -15
-            if tilt:
-                eyebrow = eyebrow.rotate(tilt, Image.Resampling.BICUBIC)
-            offset = -5 if (emotion in ("smirk","confused") and side == 1) else 0
-            face.alpha_composite(eyebrow, (5+lo, 5+round(2*p.brow)+offset))
-            blink = p.lids if eye != "blink" else 1
-            if emotion == "wink" and side == 1:
-                blink = 1
-            closed = blink > .82
-            closed_key = "smile" if emotion in ("pleased", "laughing") and "smile" in self.eyes else "blink"
-            strip, edge = self.eyes[closed_key if closed else eye]
-            lid = strip.crop((lo,0,lo+90,strip.height))
-            if not closed and eye != "happy":
-                mask = self.eye_masks[eye, lo]
-                xx, yy = self.eye_grid
-                lid = Image.fromarray(cv2.remap(np.asarray(lid),
-                    xx[:lid.height]-mask*np.float32(1.7*p.gaze - .65*p.turn),
-                    yy[:lid.height]-mask*np.float32(2*p.gaze_y), cv2.INTER_LINEAR))
-            height = lid.height if closed else max(4, round(lid.height * (1-blink*.9)))
-            if height != lid.height:
-                lid = lid.resize((90,height), Image.Resampling.BILINEAR)
-            face.alpha_composite(lid, (5+lo, edge-240+round((strip.height-height)*.67)))
         if emotion == "crying":
             d = ImageDraw.Draw(face)
             for x in (43,147):
@@ -321,7 +276,7 @@ class Rig:
                     d.arc((97-w,y-h+2,93+w,y+h-2), 215, 325, fill="#fff3e8", width=2)
         else:
             face.alpha_composite(self.mouths[mouth], (60,115))
-        return self.portrait.compose(face, p, eye, brow, mouth, speaking, emotion=="wink")
+        return self.portrait.compose(face, p, eye, brow, mouth, speaking, emotion)
 
     def render(self, t, p, emotion, hands=(), shy="not shy", speaking=False):
         dt = .033 if self.last_render is None else max(0., min(.15, t-self.last_render))
