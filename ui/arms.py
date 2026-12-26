@@ -19,6 +19,8 @@ class ArmRig:
         self.rest.paste(torso, (0, 64))
         self.cels = [self.rest]
         self.phase = [0., 0.]
+        y, x = np.indices((320,574), dtype=np.float32)
+        self.sleeve = np.clip((x-385)/32,0,1)*np.clip((y-163)/45,0,1)
         self.sources = [None]
         sheets = {}
         for name, i in self.sequence:
@@ -31,11 +33,17 @@ class ArmRig:
             self.sources.append(source)
             self.cels.append(Image.fromarray(source[:320]))
         self.motion = self._motion(self.sources[1:])
+        # Remove the shirt before interpolation. Otherwise optical flow
+        # drags the knot and collar along with the fingers crossing them.
+        for i, source in enumerate(self.sources[1:], 1):
+            self.sources[i] = self._arm(source, i)
+            self.cels[i] = Image.fromarray(self.sources[i][:320])
+        self.cels[0] = Image.new("RGBA", self.rest.size)
         self.grid = np.indices((366,334), dtype=np.float32)[::-1].transpose(1,2,0).copy()
         # Prepare fractional cels once. Optical flow must stay out of the
         # 33 ms render budget, including the very first spoken phrase.
         self.frames = [self._sample(i/4) for i in range(4*len(self.sequence)+1)]
-        del self.sources, self.grid, self.motion
+        del self.sources, self.grid, self.motion, self.cels
         self.frame = lru_cache(maxsize=24)(self._frame)
 
     def register(self, cell):
@@ -62,6 +70,26 @@ class ArmRig:
         mask = (labels == labels[220,285]).astype(np.uint8)
         image[cv2.dilate(mask, np.ones((3,3), np.uint8)) == 0] = 0
         return image
+
+    def _arm(self, source, i):
+        y, x = np.indices(source.shape[:2])
+        r, g, b, alpha = source.astype(np.int16).transpose(2,0,1)
+        # Keep the entire limb including shading and its line art.
+        skin = ((r-b > 25) & (g-b > 4) & (r > 124) & (alpha > 100)
+                & (x > 278) & ((x > 345) | (y > (146 if i >= 11 else 177))))
+        # The exposed neck has the same colour as the fingertips.
+        neckline = 324 - .55*(y-150) if i == 11 else 326
+        skin &= (y > 181) | (x > neckline)
+        _, labels, stats, _ = cv2.connectedComponentsWithStats(skin.astype(np.uint8))
+        skin = (labels > 0) & (stats[labels, cv2.CC_STAT_AREA] > 45)
+        edge = cv2.dilate(skin.astype(np.uint8), np.ones((5,5), np.uint8))
+        hand = cv2.GaussianBlur(edge.astype(np.float32), (5,5), .85)
+        weight = hand
+        weight[:320] = np.maximum(hand[:320], self.sleeve)
+        weight[320:,385:] = np.clip((x[320:,385:]-385)/32,0,1)
+        # Premultiply only the coverage, so transparent fabric cannot
+        # bleed into a moving fingertip.
+        return np.rint(source*weight[...,None]).astype(np.uint8)
 
     @staticmethod
     def foreground(body):
@@ -103,47 +131,50 @@ class ArmRig:
         offset = np.array([dx,dy],np.float32)
         a = cv2.remap(a, self.grid-f*offset, None, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
         b = cv2.remap(b, self.grid+(1-f)*offset, None, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
-        if 6 <= i <= 11:
+        if 6 <= i <= 12:
             # At the tie the moving hand covers fabric and uncovers it on
             # the other side. Follow the fingers, then feather into the sleeve.
             x, y = self.grid.transpose(2,0,1)
-            ridge = (320, 291, 259, 218, 172, 146)[i-6] + f*dy
-            slope = (0., .12, .28, .52, .66, .72)[i-6]
+            ridge = (320, 291, 259, 218, 172, 146, 130)[i-6] + f*dy
+            slope = (0., .12, .28, .52, .66, .72, .72)[i-6]
             distance = y-ridge-slope*(x-90).clip(0,125)
-            hand = np.clip((182-x)/50,0,1)*np.clip((x-18)/25,0,1)
-            follow = (hand*np.clip((77-abs(distance))/32,0,1))[...,None]
+            hand = np.clip((210-x)/57,0,1)
+            follow = (hand*np.clip((104-abs(distance))/32,0,1))[...,None]
             a = a*(1-follow)+offset*follow
             b = b*(1-follow)-offset*follow
         first = cv2.remap(self.sources[i][40:,240:], self.grid-f*a, None, cv2.INTER_LINEAR)
         second = cv2.remap(self.sources[i+1][40:,240:], self.grid-(1-f)*b, None, cv2.INTER_LINEAR)
         body = Image.blend(self.cels[i], self.cels[i+1], f)
         mixed = cv2.addWeighted(first, 1-f, second, f, 0)
-        if 6 <= i <= 11:
-            weight = np.clip((distance+22)/44,0,1)
-            weight = (f + hand*(weight-f))[...,None]
-            moving = first*(1-weight)+second*weight
-            # Keep collar lines fixed outside the moving skin silhouette.
-            r, g, blue = moving[:,:,:3].transpose(2,0,1)
-            skin = ((r-blue > 22) & (g-blue > 4) & (r > 120)).astype(np.uint8)
-            mask = cv2.GaussianBlur(cv2.dilate(skin, np.ones((11,11), np.uint8))
-                                    .astype(np.float32), (9,9), 2)
-            still = self.sources[i][40:,240:]*(1-weight)+self.sources[i+1][40:,240:]*weight
-            mask = (1-hand*(1-mask))[...,None]
-            mixed = (moving*mask+still*(1-mask)).astype(np.uint8)
+        if 6 <= i <= 12:
+            # At finger gaps use one sharp outline. Cross-fading two different
+            # silhouettes makes the tie show through the palm.
+            near = first if f < .5 else second
+            mixed = (mixed*(1-follow)+near*follow).astype(np.uint8)
         body.paste(Image.fromarray(mixed), (240,40))
         return body
 
     def _frame(self, right, left):
         if not (left or right):
             return self.rest
-        body = self.frames[round(4*(left or right))].copy()
-        if right and left:
-            half = self.frames[round(4*right)].crop((285,0,570,320))
-            body.paste(half.transpose(Image.Transpose.FLIP_LEFT_RIGHT), (0,0))
-        elif right:
-            body = body.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
-            body = body.crop((4,0,578,320))
-        return Image.blend(self.rest, body, min(1., max(left,right)/3))
+        body = np.asarray(self.rest)
+        for phase, mirror in ((right, True), (left, False)):
+            if not phase:
+                continue
+            arm = np.asarray(self.frames[round(4*phase)])
+            # Replace only the active sleeve and the pixels covered by
+            # the limb. Never mirror the neck, shirt or opposite shoulder.
+            weight = min(1., phase/3)
+            coverage = np.maximum(self.sleeve, arm[:,:,3].astype(np.float32)/255)
+            if mirror:
+                arm = cv2.flip(arm[:,:570], 1)
+                coverage = cv2.flip(coverage[:,:570], 1)
+            w = arm.shape[1]
+            result = body.copy()
+            base = body[:,:w]*(1-weight*coverage[...,None])
+            result[:,:w] = np.clip(base+weight*arm, 0, 255).astype(np.uint8)
+            body = result
+        return Image.fromarray(body)
 
     def pose(self, dt, hands, speaking=False):
         for i, side in enumerate(("right", "left")):

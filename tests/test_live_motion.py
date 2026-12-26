@@ -332,3 +332,18 @@ def test_speech_gestures_stay_low_and_release_after_interruption(body_rig):
         assert down[-1] == 0
         assert np.max(np.abs(np.diff(up+down))) <= .75
         assert np.all(np.diff(down) <= 0)
+
+
+@pytest.mark.parametrize("mirror", [False, True])
+def test_gesture_keeps_neck_and_opposite_shoulder_fixed(body_rig, mirror):
+    rest = np.asarray(body_rig.rest)
+    quiet = slice(310, None) if mirror else slice(None, 260)
+    for step in range(4*len(body_rig.sequence)+1):
+        phase = step/4
+        key = (phase, 0) if mirror else (0, phase)
+        frame = np.asarray(body_rig.frame(*key))
+        assert np.array_equal(frame[:, quiet], rest[:, quiet]), key
+        assert np.array_equal(frame[:150, 261:308], rest[:150, 261:308]), key
+        if phase <= 11:
+            # Speech gestures stay inside the shoulder line at this height.
+            assert np.array_equal(frame[160,:,3] > 128, rest[160,:,3] > 128), key
