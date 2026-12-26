@@ -1,6 +1,7 @@
 """Послойный рендер Юки. Скелет в координатах 287×320, расчёт с двойным разрешением."""
 from dataclasses import dataclass
 import logging
+from random import Random
 from math import sin, cos, pi, exp
 
 import cv2
@@ -29,6 +30,9 @@ class Pose:
     turn: float = 0.
     locks: tuple = (0., 0., 0.)
     lift: float = 0
+    smile: float = 0
+    glance: float = 0
+    glance_y: float = 0
 
     def matrix(self):
         # Ось вращения в основании черепа. При кивке лицо уходит вперёд и вниз.
@@ -86,8 +90,55 @@ class Gestures:
         return (self.hand,)
 
 
+class Attention:
+    """Short glances alternating with longer periods of eye contact."""
+    def __init__(self, seed):
+        self.rng = Random(seed)
+        self.next_glance = 2.
+        self.away = False
+        self.focus = (0., 0.)
+        self.adjust = 0.
+        self.offset = (0., 0.)
+        self.engaged = False
+        self.reaction = -10.
+        self.next_smile = 6.
+
+    def sample(self, t, target, idle):
+        rand = self.rng.uniform
+        if not idle or target is not None:
+            self.focus = (0., 0.)
+            self.away = False
+            self.next_glance = t+1.6
+        elif t >= self.next_glance:
+            self.away = not self.away
+            if self.away:
+                self.focus = (self.rng.choice((-1, 1))*rand(.95, 1.8), rand(-.65, .75))
+                self.next_glance = t+rand(.55, 1.35)
+            else:
+                self.focus = (0., 0.)
+                self.next_glance = t+rand(2.4, 5.2)
+
+        # Small corrective saccades stay in the eyes alone.
+        if t >= self.adjust:
+            self.adjust = t+rand(.45, 1.3)
+            self.offset = (rand(-.32, .32), rand(-.18, .18))
+        engaged = idle and target is not None
+        if not idle:
+            self.reaction = -10.
+        elif (engaged and not self.engaged and t-self.reaction > 4) or (
+                not self.away and t >= self.next_smile):
+            self.reaction = t
+            self.next_smile = t+rand(10., 19.)
+        self.engaged = engaged
+        age = t-self.reaction
+        smile = smooth((age-.16)/.52)*(1-smooth((age-1.08)/.95))
+        brow = smooth(age/.18)*(1-smooth((age-.2)/.48))
+        return self.focus, smile, brow
+
+
 class Motion:
-    def __init__(self):
+    def __init__(self, seed=None):
+        self.attention = Attention(seed)
         self.pose = Pose()
         self.last = None
         self.last_mode = None
@@ -103,16 +154,18 @@ class Motion:
         if mode != self.last_mode:
             self.since, self.last_mode = t, mode
         u = t-self.since
-        breath = sin(t*1.62) + .18*sin(t*3.24-.7)
+        # Continuous respiratory phase with a shorter inhale and slower release.
+        cycle = 1.51*t + .32*sin(.43*t) + .14*sin(.77*t)
+        breath = (.90+.10*sin(.31*t))*(sin(cycle)+.16*sin(2*cycle))
+        breath *= 1-.34*self.pose.accent
         roll = 1.65*sin(.82*t) + .75*sin(t*1.79)
         x, y = 1.65*sin(.74*t), -1.35*breath
         pitch = 0.
         # Короткий перевод взгляда, затем фиксация. Голова догоняет глаза.
-        phase = t % 12.7
-        gaze, gaze_y = next((gx, gy) for end, gx, gy in (
-            (1.8, 0., 0.), (2.65, -1.6, .45), (5.4, 0., 0.),
-            (6.85, 1.9, -.65), (7.4, 1.4, .4), (10.8, 0., 0.),
-            (11.7, -.9, -.6), (12.7, 0., 0.)) if phase < end)
+        idle = (mode is None and not listening and emotion == "neutral"
+                and speech < .04 and self.pose.accent < .08 and viseme is None)
+        (gaze, gaze_y), smile, surprise = self.attention.sample(t, target, idle)
+        dx, dy = self.attention.offset if idle else (0., 0.)
         if target is not None:
             gaze, gaze_y = target
         if listening:
@@ -120,7 +173,7 @@ class Motion:
             roll = -3.4 + .6*sin(t*2)
             pitch = -.26
         accent = self.pose.accent
-        brow = .4*sin(2.2*t) - 1.9*accent - float(listening)
+        brow = .4*sin(2.2*t) - 1.9*accent - float(listening) - 1.55*surprise
         lift = 0.
         if mode == "music":
             # Кивок вокруг основания шеи. Плечи следуют за движением корпуса.
@@ -172,15 +225,16 @@ class Motion:
             pose.jaw = 0.
         elif viseme is not None:
             jaw *= .85 + .25*speech
-        for key, target, speed in (("x", x, 12), ("y", y, 34 if mode=="music" else 13),
+        for key, goal, speed in (("x", x, 12), ("y", y, 34 if mode=="music" else 13),
                                    ("roll", roll, 16), ("pitch", pitch, 32), ("breath", breath, 12),
-                                   ("gaze", gaze, 30), ("gaze_y", gaze_y, 24),
+                                   ("smile", smile, 12), ("glance", dx, 32),
+                                   ("glance_y", dy, 32), ("gaze", gaze, 30), ("gaze_y", gaze_y, 24),
                                    ("accent", speech, 10 if speech > accent else 4),
                                    ("spread", spread, 50 if viseme is not None else 20),
                                    ("brow", brow, 16), ("lift", lift, 22),
                                    ("jaw", jaw, 57 if viseme is not None else 32)):
             value = getattr(pose, key)
-            setattr(pose, key, value + (target-value)*(1-exp(-speed*dt)))
+            setattr(pose, key, value + (goal-value)*(1-exp(-speed*dt)))
         pose.lids = blink
         # Сначала переводим взгляд и только потом разворачиваем голову.
         turn = pose.gaze * (.45 if target is not None else .29)

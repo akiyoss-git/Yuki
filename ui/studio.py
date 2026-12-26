@@ -148,14 +148,16 @@ class Portrait:
         # замены рисунка радужки, ресниц или линз.
         squeeze = {"happy":.14, "angry":.18, "annoyed":.25, "deadpan":.25,
                    "sleepy":.42, "surprised":-.12}.get(eye,0.)
+        smile = pose.smile if emotion == "neutral" and not speaking else 0.
+        squeeze += .085*smile
         closure = squeeze + (1-squeeze)*lids
         arch = {"angry":-.16, "annoyed":-.1, "surprised":.0}.get(brow,0.)
         lift = {"surprised":-5., "happy":-2., "angry":3.}.get(brow,0.)
         if emotion in ("sad","nervous","crying","scared"):
             arch = .16
         brows = ramp((19-abs(y-34))/11)*ramp((32-abs(u))/13)
-        px = x-iris*np.float32(1.35*pose.gaze-.55*pose.turn)
-        py = y-iris*np.float32(1.5*pose.gaze_y)
+        px = x-iris*np.float32(1.35*(pose.gaze+pose.glance)-.55*pose.turn)
+        py = y-iris*np.float32(1.5*(pose.gaze_y+pose.glance_y))
         py -= brows*(lift+arch*outer+1.5*pose.brow)
         scale = np.maximum(.09,1-closure)
         sy = 81 + (py-81)/scale
@@ -178,6 +180,14 @@ class Portrait:
         overlay = np.asarray(features).copy()
         if mouth=="neutral" and (not speaking or (pose.jaw < .055 and pose.viseme != 21)):
             overlay[110:]=0
+            if smile > .01:
+                # Lift the corners of the native mouth in the same UV space.
+                mx, my = x[126:151,75:116], y[126:151,75:116]
+                corners = np.minimum(((mx-95)/9)**2, 1.)
+                bend = smile*(2.9*corners-.55)
+                lips = sample(pixels, 95+(mx-95)/(1+.22*smile), my+bend)
+                lips[:,:,3] = 255*ramp((19-abs(mx-95))/6)*ramp((12-abs(my-138))/5)
+                result[126:151,75:116] = lips
         else:
             result[self.lips] = self.skin[self.lips]
         layer = Image.fromarray(result.astype(np.uint8))

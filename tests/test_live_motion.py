@@ -377,3 +377,40 @@ def test_visible_finger_frames_are_never_skipped(body_rig, rate, side, index):
         down = [body_rig.pose(1/rate, ())[index] for _ in range(90)]
         assert [p for p in down if p >= 6] == list(np.arange(stop-.25, 5.75, -.25))
         assert down[-1] == 0
+
+
+def test_idle_eye_corrections_do_not_turn_head():
+    motion = Motion(seed=5)
+    offsets = []
+    for frame in range(60):
+        p = motion.sample(frame/30)
+        offsets.append((p.glance, p.glance_y))
+        assert p.turn == 0
+        assert abs(p.glance) <= .32 and abs(p.glance_y) <= .18
+    assert np.linalg.norm(np.subtract(offsets[50], offsets[20])) > .03
+    for frame in range(60, 75):
+        p = motion.sample(frame/30)
+    assert abs(p.turn) > .15
+    assert abs(p.turn) <= .29*abs(p.gaze)+.001
+
+
+def test_attention_smile_releases_and_does_not_repeat_on_stationary_target():
+    m = Motion(seed=13)
+    smiles = [m.sample(t/30, target=(1., .3)).smile for t in range(180)]
+    assert max(smiles[:5]) == 0
+    assert max(smiles) > .9
+    assert max(smiles[80:]) < .01
+    assert m.pose.turn == pytest.approx(.45)
+
+
+def test_quiet_expression_does_not_replace_visemes_or_sleep():
+    m = Motion(seed=12)
+    for frame in range(30):
+        m.sample(frame/30, target=(1., 0.))
+    assert m.pose.smile > .9
+    for frame in range(30, 50):
+        p = m.sample(frame/30, speech=.55, viseme=1)
+    assert p.smile < .01 and p.jaw > .25
+    for frame in range(50, 250):
+        p = m.sample(frame/30, mode="nap")
+        assert p.lids == 1 and p.smile < .01

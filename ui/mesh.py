@@ -94,7 +94,10 @@ class HeadMesh:
                 skin[row,:,0] = np.interp(X[row], projected, X[row])
             left,right,bangs = p.locks
             side = ramp((abs(X-285)-72)/40)
-            skin[:,:,0] -= self.tips*side*(left+(right-left)*self.right)
+            swing = self.tips*side*(left+(right-left)*self.right)
+            skin[:,:,0] -= swing
+            # Tips rise on the trailing side of a turn. Keep the roots fixed.
+            skin[:,:,1] -= .26*swing*(2*self.right-1)
             skin[:,:,0] -= .34*bangs*ramp((Y-157)/100)*ramp((302-Y)/40)
         else:
             skin = self.project(self.skull, angle)
