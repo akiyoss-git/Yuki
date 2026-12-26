@@ -36,6 +36,7 @@ class Animator:
         self.frames = 0
 
     def stop(self):
+        self.props.place_sprite(0)
         self.actions.close()
         self.audio.stop()
         self.rig.mesh.close()
@@ -84,6 +85,10 @@ class Animator:
                 self.last_word = app._player.word_at
             else:
                 self.last_word = -10.
+        life = getattr(app, "_life", None)
+        if mode == "tea" and life and (speaking or app._ptt_recording):
+            life.interrupt(restore=False)
+            mode = None
         if now >= self.next_blink:
             self.motion.blink_at = t
             self.next_blink = now + 4.1 + 1.4*sin(t*3)
@@ -92,12 +97,17 @@ class Animator:
                  and not getattr(app, "_ptt_recording", False)
                  and not getattr(app, "_llm_busy", False) and not getattr(app, "_away", False)
                  and app._current_emotion in ("neutral", "happy", "sleepy", "tired", "pleased"))
+        zone = getattr(app, "_touch_zone", "")
+        contact = (zone if quiet and target and zone in ("head", "face", "shoulders")
+                   and not getattr(app, "_drag_offset", None) and not app._stretching
+                   and not self.actions.active else "")
         arm_time = max(self.rig.arm_rig.phase)/7.5
-        action = self.actions.sample(t, quiet, app._stretching, arm_time)
+        action = self.actions.sample(t, quiet and not contact, app._stretching, arm_time)
         if action:
             target = (0., 0.)
         pose = self.motion.sample(t, mode, app._current_emotion, beat, level,
-                                  target, getattr(app, "_ptt_recording", False), spread, viseme)
+                                  target, getattr(app, "_ptt_recording", False), spread, viseme,
+                                  contact, life.warmth if life and quiet and not action else 0.)
         hands = app._active_hands()
         if action or (app._stretching and quiet):
             hands = ()
@@ -151,6 +161,7 @@ class Animator:
             self.job = app.root.after(delay, self.tick)
         except Exception:
             log.exception("Остановлен рендер анимации")
+            self.props.place_sprite(0)
             self.audio.stop()
             self.actions.close()
             self.rig.mesh.close()

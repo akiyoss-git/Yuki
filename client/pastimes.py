@@ -1,5 +1,6 @@
 """Занятия в паузах между репликами. Все операции с Tk идут в его потоке."""
 from datetime import datetime
+from math import exp
 import random
 from time import monotonic
 
@@ -9,7 +10,7 @@ LABELS = {"book": "Почитать", "tea": "Попить чай", "music": "П
           "focus": "Поработать", "nap": "Вздремнуть"}
 POSES = {
     "book": ("neutral", ()),
-    "tea": ("pleased", ()),
+    "tea": ("neutral", ()),
     "focus": ("deadpan", ()),
     "music": ("smug", ()),
     "nap": ("blink", ()),
@@ -50,6 +51,39 @@ class Pastimes:
         self.deadline = 0
         self.resume_at = monotonic() + 15
         self.idle_at = self.resume_at
+        self.warmth = 0.
+        self.updated = self.resume_at - 15
+        self.last_stamp = None
+        self.wish = None
+        self.wish_context = None
+
+    def plan(self, now, hour):
+        emotion, stamp = self.backend.last_expression
+        self.warmth *= exp(-max(0., now-self.updated)/480)
+        self.updated = now
+        if stamp != self.last_stamp and 0 <= now-stamp < 1200:
+            self.last_stamp = stamp
+            if emotion in ("happy", "excited", "love", "wink", "pleased", "laughing"):
+                self.warmth = min(1., self.warmth+.45)
+            elif emotion in ("sad", "crying", "nervous", "annoyed", "angry"):
+                self.warmth = max(-1., self.warmth-.45)
+        if hour >= 23 or hour < 7 or (emotion in ("tired", "sleepy") and now-stamp < 1200):
+            mood = "sleepy"
+        elif abs(self.warmth) > .25:
+            mood = "happy" if self.warmth > 0 else "sad"
+        else:
+            mood = "neutral"
+        key = (hour, mood, self.previous)
+        if self.wish_context != key:
+            self.wish_context = key
+            self.wish = choose(hour, mood, self.previous)
+        return mood
+
+    def wish_label(self):
+        mood = self.plan(monotonic(), datetime.now().hour)
+        feeling = {"sleepy": "Клонит в сон", "happy": "Настроение отличное",
+                   "sad": "Немного грустно", "neutral": "Всё спокойно"}[mood]
+        return f"{feeling}. Хочу {LABELS[self.wish].lower()}"
 
     def start(self):
         if self.job is None:
@@ -104,6 +138,7 @@ class Pastimes:
 
     def update(self, now):
         a, b = self.app, self.backend
+        self.plan(now, datetime.now().hour)
         if self.busy() or a.root.state() == "iconic":
             self.interrupt()
             return
@@ -134,7 +169,4 @@ class Pastimes:
                 self.idle_at = now + random.randint(55, 120)
             return
         if now >= self.idle_at:
-            mood, stamp = b.last_expression
-            if now - stamp > 1200:
-                mood = "neutral"
-            self._begin(choose(datetime.now().hour, mood, self.previous), now)
+            self._begin(self.wish, now)

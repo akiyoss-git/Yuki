@@ -91,7 +91,8 @@ class Portrait:
                 cel = sample(cell,(x-285+shift)/.72+center,coords)
                 # Отделяем волосы позади шеи, чтобы они не перекрывали её.
                 purple = cel[:,:,2].astype(float) > cel[:,:,1]+1.
-                rear = (y>374)&purple
+                # Keep the outer locks on the same layer as the front view.
+                rear = behind & purple
                 back = cel.copy()
                 back[cv2.dilate(rear.astype(np.uint8), np.ones((5,5),np.uint8))==0] = 0
                 self.backs[key] = Image.fromarray(back)

@@ -9,6 +9,33 @@ from services.beat import Detector, Loopback, pulse
 from ui.rig import Motion
 
 
+def test_contact_reactions_release_and_follow_through():
+    for zone in ("head", "face", "shoulders"):
+        motion, control = Motion(5), Motion(5)
+        for i in range(10):
+            p = motion.sample(i/30, target=(.8, 0), contact=zone)
+            base = control.sample(i/30, target=(.8, 0))
+        if zone == "head":
+            assert p.lids > .95 and p.smile > .5
+        elif zone == "face":
+            assert p.x < base.x-1
+        else:
+            assert p.y < base.y-1
+        assert p.locks != base.locks and p.tie != base.tie
+        for i in range(10, 100):
+            p = motion.sample(i/30, target=(.8, 0), contact=zone)
+            base = control.sample(i/30, target=(.8, 0))
+        assert abs(p.tie-base.tie) < .01
+        assert abs(p.roll-base.roll) < .01
+
+
+def test_speech_interrupts_head_pat():
+    motion = Motion(5)
+    motion.sample(0, contact="head")
+    assert motion.sample(.25, contact="head").lids > .95
+    assert motion.sample(.29, speech=.7).lids == 0
+
+
 @pytest.mark.parametrize("rate", [24000, 44100, 48000])
 def test_kicks_and_pause(rate):
     detector = Detector(rate)

@@ -413,6 +413,9 @@ class FrontendApp(BlinkStretchMixin):
 
         if self._life:
             activities = tk.Menu(menu, tearoff=0)
+            if not self._life.mode and not self._backend_app.pastimes_off and not self._sleeping:
+                activities.add_command(label=self._life.wish_label(), state="disabled")
+                activities.add_separator()
             for key, label in LABELS.items():
                 activities.add_command(label=label, command=lambda mode=key: self._life.preview(mode),
                                        state="disabled" if self._sleeping or self._life.busy() else "normal")

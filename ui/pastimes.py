@@ -2,6 +2,17 @@
 from math import cos, sin, pi
 from time import monotonic
 
+
+def tea_trip(t):
+    """Fraction off the left edge, walking cadence and whether the cup is held."""
+    def ease(u):
+        u = min(1., max(0., u))
+        return u*u*(3-2*u)
+    departure = ease((t-.25)/1.15)
+    arrival = ease((t-2.1)/1.35)
+    stride = sin(pi*arrival) if t >= 2.1 else -sin(pi*departure)
+    return departure-arrival, stride, t >= 2.1
+
 INK = "#33283f"
 PINK = "#ff91b6"
 MINT = "#9fe4db"
@@ -20,8 +31,15 @@ class Props:
         self.live = False
         self.head = None
         self.beat = self.lift = 0.
+        self.travel = 0
+
+    def place_sprite(self, offset):
+        if offset != self.travel:
+            self.c.move(self.animator.owner._sprite_item, offset-self.travel, 0)
+            self.travel = offset
 
     def stop(self):
+        self.place_sprite(0)
         if self.animator and self.mode == "music":
             self.animator.audio.stop()
         if self.job is not None:
@@ -58,11 +76,18 @@ class Props:
         self.c.delete(self.tag)
         self.dynamic = True
         self.beat, self.lift = beat, pose.lift
+        if self.mode == "tea":
+            distance, _, carrying = tea_trip(t)
+            self.place_sprite(-round((self.x+145)*distance))
+            if not carrying:
+                return
         if self.mode == "music":
             self.head = pose.matrix().tolist()
         getattr(self, "_" + self.mode)()
         self.head = None
         getattr(self, "_" + self.mode + "_frame")(t)
+        if self.travel:
+            self.c.move(self.tag, self.travel, 0)
 
     def _item(self, kind, xy, **style):
         if self.head:
@@ -74,7 +99,7 @@ class Props:
                                b[0]*x + b[1]*y + b[2]/2))
             xy = points
         if self.mode == "tea":
-            xy = [v if i%2 == 0 or v >= 320 else v-self.lift*60 for i,v in enumerate(xy)]
+            xy = [v if i%2 == 0 else v-self.lift*60 for i,v in enumerate(xy)]
         coords = [n + (self.x if i % 2 == 0 else self.y) for i, n in enumerate(xy)]
         tags = ("pastime", "pastime_motion") if self.dynamic else ("pastime",)
         return getattr(self.c, "create_" + kind)(*coords, tags=(*tags,self.tag), **style)
@@ -148,32 +173,21 @@ class Props:
             self.star(83, 232, 4 + 2*sin(3*t), "#ffcd73")
 
     def _tea(self):
-        # Локти остаются у нижнего края, кисти движутся с чашкой.
-        for side in (-1, 1):
-            self.poly("#fff3d4", side*72, 322, side*51, 322, side*34, 296,
-                      side*37, 278, side*49, 280, side*54, 300, outline="#694839", width=1)
-        self.oval(MINT, 38, 279, 19, 16, INK)
-        self.oval(INK, 41, 279, 10, 8)
-        self.poly(MINT, -40, 260, 40, 260, 34, 294, 25, 304, -25, 304, -34, 294)
-        self.oval(PAPER, 0, 260, 40, 9, INK)
-        self.oval("#b97145", 0, 261, 34, 6)
-        self.oval("#ffdc99", -9, 260, 12, 2)
-        self.line(PAPER, 3, -32, 274, -29, 287)
-        self.star(0, 285, 10, "#46707a")
-        self.line(INK, 1, 22, 262, 25, 280)
-        self.poly(PINK, 19, 281, 25, 277, 31, 281, 31, 293, 19, 293, width=1)
-
-        for side in (-1, 1):
-            x = side*42
-            self.oval("#ffedcc", x, 286, 10, 14, "#694839")
-            for i in range(3):
-                self.line("#8c604f", 7, x, 278+i*6, x-side*(11-i), 282+i*6)
-                self.line("#fff3d4", 5, x, 278+i*6, x-side*(11-i), 282+i*6)
+        from PIL import ImageTk
+        from ui.tea import TOP, tea_layer
+        rig = self.animator.rig.arm_rig if self.live else None
+        layer = tea_layer(round(60*self.lift), rig)
+        if layer is not getattr(self, "_tea_layer", None):
+            self._tea_photo = ImageTk.PhotoImage(layer, master=self.c)
+            self._tea_layer = layer
+        self.c.create_image(self.x, self.y+TOP, anchor="n", image=self._tea_photo,
+                            tags=("pastime", self.tag))
 
     def _tea_frame(self, t):
         for i in range(3):
             p = (t/3 + i/3) % 1
-            x, y = (i-1)*15, 251 - p*34
+            x = (i-1)*12 + (-1 if i == 0 else 1)*self.lift*(18+22*p)
+            y = 246 - p*(34-22*self.lift)
             self.line(("#fff1da", "#ead4ff", "#ffedcf")[i], 1+2*sin(p*pi),
                       x, y, x+6*sin(5*p), y-7, x-6*cos(6*p), y-14, x+3, y-20, smooth=True)
 

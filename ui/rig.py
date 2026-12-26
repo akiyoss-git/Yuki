@@ -9,6 +9,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 from ui.arms import ArmRig
 from ui.mesh import HeadMesh, Locks, pair
+from ui.pastimes import tea_trip
 
 
 @dataclass
@@ -33,6 +34,8 @@ class Pose:
     smile: float = 0
     glance: float = 0
     glance_y: float = 0
+    tie: float = 0.
+    sway: float = 0.
 
     def matrix(self):
         # Ось вращения в основании черепа. При кивке лицо уходит вперёд и вниз.
@@ -144,11 +147,15 @@ class Motion:
         self.last_mode = None
         self.since = 0.
         self.locks = Locks()
+        self.contact = ""
+        self.touch_at = self.touch_ready = -10.
+        self.tie_velocity = 0.
         self.turn_velocity = 0.
         self.blink_at = -10.
 
     def sample(self, t, mode=None, emotion="neutral", beat=0., speech=0.,
-               target=None, listening=False, spread=.5, viseme=None):
+               target=None, listening=False, spread=.5, viseme=None,
+               contact="", warmth=0.):
         dt = min(.1, max(.001, t-self.last)) if self.last is not None else .04
         self.last = t
         if mode != self.last_mode:
@@ -183,7 +190,11 @@ class Motion:
             pitch = .68*beat
             brow -= .85*beat
         elif mode == "tea":
-            phase = (u+1) % 8
+            _, stride, _ = tea_trip(u)
+            phase = (max(0., u-3.45)+1) % 8
+            gaze = 1.65*stride
+            roll -= 3*stride
+            y += abs(stride)*(2.6*sin(15*u)+1.)
             lift = smooth((phase-2)/1.3)*smooth((5.6-phase)/1.4)
             pitch = lift*.75
             roll -= lift*4
@@ -216,6 +227,36 @@ class Motion:
         roll += 1.2*accent*sin(t*3)
         age = t-self.blink_at
         blink = smooth(age/.065) * (1-smooth((age-.09)/.125))
+        if mode == "tea":
+            blink = max(blink, smooth((lift-.68)/.31))
+            smile = .55*(1.-lift)
+        if contact != self.contact:
+            self.contact = contact
+            if contact and t >= self.touch_ready:
+                self.touch_at, self.touch_ready = t, t+1.4
+                self.touch_side = 1 if target and target[0] > 0 else -1
+                self.touch_kind = contact
+        if listening or mode or speech or viseme is not None:
+            self.touch_at = -10.
+        age = t-self.touch_at
+        if 0 <= age < 1.15:
+            pulse = smooth(age/.21)*(1-smooth((age-.39)/.76))
+            side = self.touch_side
+            if self.touch_kind == "head":
+                roll -= 4*side*pulse
+                y += 2*pulse
+                blink = max(blink, pulse)
+                smile = max(smile, .85*pulse)
+            elif self.touch_kind == "face":
+                x -= 3*side*pulse
+                brow += 1.4*pulse
+                blink = max(blink, sin(pi*min(1., age/.29))**2)
+            else:
+                roll += 3*side*pulse
+                y -= 2*pulse
+        if idle:
+            smile = max(smile, .42*warmth)
+            pitch += .16*max(0., -warmth)
         if mode == "nap" or emotion == "blink":
             blink = 1.
         pose = self.pose
@@ -240,7 +281,9 @@ class Motion:
         turn = pose.gaze * (.45 if target is not None else .29)
         if mode in ("book", "focus", "music"):
             turn *= .45
-        if mode in ("tea", "nap") or listening:
+        if mode == "tea":
+            turn = .58*stride
+        if mode == "nap" or listening:
             turn = 0.
         # Критическое затухание сохраняет скорость при смене цели взгляда.
         delta = pose.turn-turn
@@ -250,6 +293,15 @@ class Motion:
         pose.turn = turn + (delta+slope*dt)*decay
         self.turn_velocity = (self.turn_velocity-rate*slope*dt)*decay
         pose.locks = self.locks.step(dt, 9*pose.turn + 1.65*pose.roll + pose.x)
+        # A slower torso follows the head. The knot stays pinned while the
+        # free end of the tie swings back towards vertical under gravity.
+        pose.sway += (pose.x-pose.sway)*(1-exp(-8*dt))
+        velocity = self.tie_velocity
+        goal = .52*pose.roll + .85*(pose.sway-pose.x)
+        for _ in range(6):
+            velocity += (92*(goal-pose.tie)-10*velocity)*dt/6
+            pose.tie = max(-4., min(4., pose.tie+velocity*dt/6))
+        self.tie_velocity = velocity
         return pose
 
 
@@ -342,10 +394,21 @@ class Rig:
         return self.portrait.compose(face, p, eye, brow, mouth, speaking, emotion)
 
     def render(self, t, p, emotion, hands=(), shy="not shy", speaking=False):
+        image = self._render(t, p, emotion, hands, shy, speaking)
+        if abs(p.tie) > .08 and not hands:
+            # Only sample inside the shirt, below the knot.
+            patch = image.crop((111, 280, 173, 320))
+            pixels = cv2.warpAffine(np.asarray(patch),
+                                    np.float32([[1, p.tie/40, 0], [0, 1, 0]]),
+                                    patch.size, borderMode=cv2.BORDER_REPLICATE)
+            image.paste(Image.fromarray(pixels[:, 6:-6]), (117, 280))
+        return image
+
+    def _render(self, t, p, emotion, hands, shy, speaking):
         dt = .033 if self.last_render is None else max(0., min(.15, t-self.last_render))
         self.last_render = t
         # Верх корпуса смещается вместе с головой, низ закреплён у края окна.
-        sx, sy = 1.55*p.x, 1.48*p.y
+        sx, sy = 1.15*p.x + .4*p.sway, 1.48*p.y
         torso_matrix = np.array([[1., -sx/215, sx*256/215],
                                  [-.004*p.roll, 1.-sy/215, sy*256/215+1.136*p.roll]])
         face = self._face(emotion,p,speaking)

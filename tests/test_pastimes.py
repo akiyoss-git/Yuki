@@ -84,3 +84,68 @@ def test_music_ends_and_no_duplicate_timer():
     assert not life.mode
     life.close()
     assert life.job is None
+
+
+def test_wish_tracks_distinct_expressions_and_fades():
+    life = Pastimes(fixture_app(), 130)
+    now = life.resume_at
+    life.backend.last_expression = ("happy", now)
+    assert life.plan(now, 14) == "happy"
+    wish = life.wish
+    life.plan(now+1, 14)
+    assert life.wish == wish and 0 < life.warmth < .45
+    life.backend.last_expression = ("happy", now+2)
+    life.plan(now+2, 14)
+    assert life.warmth > .8
+    assert life.plan(now+1500, 14) == "neutral"
+    assert life.plan(now+1501, 23) == "sleepy"
+
+
+def test_autonomous_activity_uses_announced_wish():
+    life = Pastimes(fixture_app(), 130)
+    assert life.wish_label()
+    wish = life.wish
+    life.update(life.idle_at + 1)
+    assert life.mode == wish
+
+
+def test_tea_trip_keeps_cup_and_sprite_together_and_restores_position(monkeypatch):
+    monkeypatch.setattr("PIL.ImageTk.PhotoImage", MagicMock())
+    from ui.rig import Motion
+    app = fixture_app()
+    app._sprite_item = 33
+    props = Pastimes(app, 130).props
+    props.animator = SimpleNamespace(owner=app)
+    props.mode = "tea"
+    motion = Motion(1)
+    for i in range(60):
+        props.draw_live(i/30, motion.sample(i/30, "tea"), 0)
+    assert props.travel < -287
+    app.canvas.create_image.assert_not_called()
+    props.draw_live(2.9, motion.sample(2.9, "tea"), 0)
+    assert -287 < props.travel < 0
+    app.canvas.create_image.assert_called()
+    app.canvas.move.assert_called_with(props.tag, props.travel, 0)
+    props.stop()
+    assert props.travel == 0
+    assert sum(c.args[1] for c in app.canvas.move.call_args_list if c.args[0] == 33) == 0
+    for i in range(90, 185):
+        pose = motion.sample(i/30, "tea")
+    assert pose.lift > .98 and pose.lids > .98
+
+
+def test_tea_grip_uses_gesture_frames_throughout_lift():
+    import numpy as np
+    from ui.tea import tea_layer, _fallback
+
+    arms = _fallback()
+    for step in range(61):
+        layer = np.asarray(tea_layer(step, arms))
+        rim = 74-step
+        assert layer[rim, 115, 3] == 255
+        # Both sets of fingers overlap the glazed sides at every height.
+        for x in (85, 130):
+            grip = layer[rim+6:rim+46, x:x+15].astype(int)
+            skin = (grip[:,:,0]-grip[:,:,2] > 25) & (grip[:,:,3] > 180)
+            assert skin.sum() > 90
+        assert not layer[:,[0,-1],3].any()
