@@ -129,8 +129,7 @@ def _pomo_start(api) -> bool:
         api.show_phrase("Уже идёт.", "deadpan")
         return True
     app = api._app
-    app.root.after(0, app._pomo_start_work)
-    api.show_phrase("Запустила.", "neutral")
+    app.root.after(0, app._start_pomo)
     return True
 
 
@@ -138,11 +137,7 @@ def _pomo_stop(api) -> bool:
     if not api.is_pomo_running:
         return False
     app = api._app
-    def _do():
-        app._pomo_running = False
-        if getattr(app, "_pomo_tick_job", None):
-            app.root.after_cancel(app._pomo_tick_job)
-    app.root.after(0, _do)
+    app.root.after(0, app._pomo_stop)
     api.show_phrase("Остановила.", "neutral")
     return True
 
@@ -150,7 +145,9 @@ def _pomo_stop(api) -> bool:
 def _pomo_pause(api) -> bool:
     app = api._app
     def _do():
-        app._pomo_paused = not getattr(app, "_pomo_paused", False)
+        if not app._pomo_running or not app._pomo_remaining:
+            return
+        app._pomo_pause_toggle()
         state = "пауза" if app._pomo_paused else "продолжаю"
         api.show_phrase(state.capitalize() + ".", "neutral")
     app.root.after(0, _do)
