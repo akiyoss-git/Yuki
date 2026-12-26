@@ -1,4 +1,5 @@
 """Единый такт лица, позы и аксессуаров. Все операции Tk выполняются в его потоке."""
+from dataclasses import replace
 import logging
 from math import sin
 from time import monotonic
@@ -14,10 +15,12 @@ log = logging.getLogger("yuki.live")
 class Animator:
     def __init__(self, owner, props, demo=False):
         from ui.rig import Rig, Motion, Gestures
+        from ui.idle_actions import IdleActions
         self.rig = Rig(ASSETS_DIR / "build-a-girl")
         self.rig.mesh.enable_gl()
         self.motion = Motion()
         self.gestures = Gestures()
+        self.actions = IdleActions(ASSETS_DIR / "build-a-girl")
         self.last_word = -10.
         self.owner, self.props, self.demo = owner, props, demo
         self.audio = Loopback()
@@ -33,6 +36,7 @@ class Animator:
         self.frames = 0
 
     def stop(self):
+        self.actions.close()
         self.audio.stop()
         self.rig.mesh.close()
         if self.job is not None:
@@ -84,16 +88,40 @@ class Animator:
             self.motion.blink_at = t
             self.next_blink = now + 4.1 + 1.4*sin(t*3)
         target = self.attention(now) if mode in (None, "music") else None
+        quiet = (not speaking and not mode and not app._sleeping
+                 and not getattr(app, "_ptt_recording", False)
+                 and not getattr(app, "_llm_busy", False) and not getattr(app, "_away", False)
+                 and app._current_emotion in ("neutral", "happy", "sleepy", "tired", "pleased"))
+        arm_time = max(self.rig.arm_rig.phase)/7.5
+        action = self.actions.sample(t, quiet, app._stretching, arm_time)
+        if action:
+            target = (0., 0.)
         pose = self.motion.sample(t, mode, app._current_emotion, beat, level,
                                   target, getattr(app, "_ptt_recording", False), spread, viseme)
         hands = app._active_hands()
+        if action or (app._stretching and quiet):
+            hands = ()
         if speaking and not mode and not app._sleeping and not app._stretching:
             hands = self.gestures.sample(t, pose, level, app._current_emotion, word)
         else:
             pose.gesture = 0.
             self.gestures.hand = None
             self.gestures.previous = 0.
-        img = self.rig.render(t, pose, app._current_emotion, hands, app._current_shy, speaking)
+        if action:
+            # Settle on the front pose before fading to the drawn face.
+            amount = min(1., max(0., (t-self.actions.started+.35)/.35))
+            if action[1] < 1 and t-self.actions.started > 1:
+                amount = action[1]
+            keep = 1.-amount
+            pose = replace(pose, turn=pose.turn*keep, roll=pose.roll*keep,
+                           pitch=pose.pitch*keep, x=pose.x*keep, y=pose.y*keep,
+                           lids=pose.lids*keep, smile=pose.smile*keep)
+        if action and action[1] >= 1:
+            img = action[0]
+        else:
+            img = self.rig.render(t, pose, app._current_emotion, hands, app._current_shy, speaking)
+            if action:
+                img = self.actions.blend(img, *action)
         # Обновляем невидимый буфер, затем меняем кадр на холсте.
         if len(self.buffers) < 2:
             self.photo = ImageTk.PhotoImage(img, master=app.root)
@@ -117,12 +145,14 @@ class Animator:
                 delay = 300
             else:
                 self.frame(now)
-                active = self.props.mode or self.demo or getattr(app, "_current_speak_id", None)
+                active = (self.actions.active or self.props.mode or self.demo
+                          or getattr(app, "_current_speak_id", None))
                 delay = max(4, round((1000/30 if active else 1000/24) - (monotonic()-now)*1000))
             self.job = app.root.after(delay, self.tick)
         except Exception:
             log.exception("Остановлен рендер анимации")
             self.audio.stop()
+            self.actions.close()
             self.rig.mesh.close()
             self.props.live = False
             app._animator = None
