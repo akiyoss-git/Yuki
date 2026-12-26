@@ -280,3 +280,25 @@ def test_wrist_enters_gradually_along_arc(kind):
     assert y[0] > 690 and y[-1] < 560
     assert x.max() > max(x[0],x[-1]) + 15
     assert np.abs(np.diff(y)).max() < 23
+
+
+def test_drawn_turns_and_neutral_reference():
+    from pathlib import Path
+    from PIL import Image
+    from ui.rig import Rig, Pose
+    from ui.mesh import X, pair
+
+    path = Path(__file__).resolve().parents[1] / "assets" / "build-a-girl"
+    rig = Rig(path)
+    assert set(rig.portrait.cels) == set(range(-8,9))
+    for angle in np.linspace(-1,1,121):
+        a,b,f = pair(angle)
+        assert 0 <= f <= 1
+        screen = X + (1-f)*rig.mesh.offsets[a] + f*rig.mesh.offsets[b]
+        assert np.diff(screen, axis=1).min() > 3
+    with Image.open(path/"yuki_reference.png") as original:
+        ref = np.asarray(original.convert("RGBA").resize((230,255), Image.Resampling.LANCZOS))
+    rendered = np.asarray(rig.render(0, Pose(), "neutral").crop((27,65,257,320)))
+    solid = ref[:,:,3]>250
+    assert np.abs(ref.astype(float)-rendered)[solid].mean() < 7
+    assert (rendered[:,:,3][solid] > 128).mean() > .99

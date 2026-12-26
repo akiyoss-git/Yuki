@@ -7,7 +7,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw
 from ui.arms import ArmRig, load_gestures, split_sleeves
-from ui.mesh import HeadMesh, Locks
+from ui.mesh import HeadMesh, Locks, pair
 
 
 @dataclass
@@ -222,114 +222,16 @@ def transform(layer, matrix, size=None):
                                          flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT))
 
 
-class FaceDepth:
-    """Свет на скулах и тень от оправы в локальных координатах лица."""
-    @staticmethod
-    def paint(base, plate):
-        # Совмещаем переносицу, скулы и подбородок с текстурой освещения.
-        y, x = np.indices((440,574), dtype=np.float32)
-        v = np.interp(y, [0, 157, 273, 314, 347, 416, 440],
-                      [0, 49, 575, 691, 855, 1196, 1253]).astype(np.float32)
-        u = 611 + (x-285)*4.65
-        sample = cv2.remap(plate, u, v, cv2.INTER_LINEAR)
-        pixels = np.array(base)
-        skin = pixels[:,:,0].astype(float) - pixels[:,:,2]
-        opacity = np.clip((skin-8)/19,0,1)*np.clip((96-abs(x-285))/15,0,1)
-        opacity = np.maximum(opacity, np.clip(1-((x-285)/12)**2-((y-347)/13)**2,0,1))
-        weight = (opacity*sample[:,:,3]/255*.78)[:,:,None]
-        pixels[:,:,:3] = pixels[:,:,:3]*(1-weight) + sample[:,:,:3]*weight
-        return Image.fromarray(pixels)
-
-    def __init__(self, glasses, fringe):
-        self.frames = np.asarray(glasses)
-        self.fringe = cv2.GaussianBlur(
-            np.asarray(fringe.crop((190,240,380,406)))[:,:,3], (11,11), 2.4)
-        self.shadow = cv2.GaussianBlur(self.frames[:,:,3], (7,7), 1.4)
-        y, x = np.indices((166,190), dtype=np.float32)
-        x -= 95
-        self.x, self.y = x, y
-        self.edge = np.clip((80-np.abs(x)-np.maximum(y-120,0)*1.12)/10,0,1)
-        self.edge *= np.clip((y-15)/31,0,1)*np.clip((166-y)/13,0,1)
-        self.sides = {}
-        for direction in (-1,1):
-            u = direction*x
-            cheek = np.clip((u-19)/49,0,1)**1.5
-            cheek += .30*np.exp(-((u+55)/23)**2-((y-116)/26)**2)
-            nose = np.exp(-((u-6)/5)**2-((y-109)/8)**2)
-            jaw = np.clip((y-133+abs(x)*.37)/32,0,1)
-            self.sides[direction] = self.edge*(104*cheek + 109*nose + 48*jaw)
-        self.lens = np.clip((76-abs(x))/25,0,1)
-
-    def compose(self, features, turn):
-        turn = float(max(-1., min(1., turn)))
-        # Переносица оправы ближе к камере, концы дужек закреплены.
-        sx = self.x + 95 - 4.7*turn*self.lens
-        frame = cv2.remap(self.frames, sx, self.y, cv2.INTER_LINEAR)
-        shadow = cv2.remap(self.shadow, self.x+95+turn*2, self.y-4, cv2.INTER_LINEAR)
-        locks = cv2.remap(self.fringe, self.x+92-6*turn, self.y-8, cv2.INTER_LINEAR)
-        eyelids = cv2.GaussianBlur(np.asarray(features)[:,:,3], (9,9), 2.1)
-        alpha = (abs(turn)*self.sides[1 if turn>=0 else -1]*.66 + shadow*.35
-                 + locks*.39*self.edge + eyelids*.22)
-        light = Image.new("RGBA", features.size, (212,121,99,0))
-        light.putalpha(Image.fromarray(np.minimum(160,alpha).astype(np.uint8)))
-        light.alpha_composite(features)
-        light.alpha_composite(Image.fromarray(frame))
-        return light
-
-
 class Rig:
     def __init__(self, path):
         self.mesh = HeadMesh()
         def read(name):
             with Image.open(path / (name + ".png")) as im:
                 return im.convert("RGBA").resize((574, 640), Image.Resampling.LANCZOS)
-        body = read("body")
-        self.base = body.crop((0, 0, 574, 440))
-        # Вырез проходит по челюсти, шея остаётся на слое корпуса.
-        cut = ImageDraw.Draw(self.base)
-        cut.polygon([(0,425),(250,425),(250,398),(268,409),(284,416),
-                     (301,409),(316,398),(316,425),(574,425),(574,440),(0,440)], fill=0)
-        # Затылочные пряди за шеей, челюсть перед ней. На исходном арте
-        # затылок и подбородок нарисованы на одном слое.
-        self.nape = self.base.copy()
-        back = ImageDraw.Draw(self.nape)
-        back.rectangle((0,0,574,376), fill=0)
-        back.rectangle((0,377,197,440), fill=0)
-        back.rectangle((371,377,574,440), fill=0)
-        back.polygon([(219,377),(285,421),(351,377)], fill="#433851")
-        back.polygon([(243,395),(284,413),(327,395),(309,416),(257,416)], fill="#433851")
-        cut.polygon([(197,382),(228,382),(251,398),(268,409),(284,416),(301,409),
-                     (316,398),(340,382),(371,382),(371,440),(197,440)], fill=0)
-        # За линией челюсти продолжаем исходную тень шеи без поперечного шва.
-        self.torso = Image.new("RGBA", (574,256))
-        self.torso.paste(body.crop((0,425,574,640)), (0,41))
-        neck = body.crop((251,425,314,426)).resize((63,41))
-        self.torso.paste(neck, (251,0))
-        self.hair = read("hair").crop((0,0,574,440))
-        with Image.open(path / "turn_right.png") as view:
-            self.views = {side: self.mesh.register_view(view.convert("RGBA"), side)
-                          for side in (-1, 1)}
-        glasses = read("glasses").crop((190,240,380,406))
-        for side, (profile, _) in self.views.items():
-            profile.paste(self.base.crop((279,340,292,356)), (279,340))
-            # Сохраняем пробор и чёлку во всех ракурсах. Новый рисунок открывает
-            # висок, ухо, затылок и скулу, когда они становятся видны сбоку.
-            yy, xx = np.indices((440,574), dtype=np.float32)
-            temple = np.clip(((285-xx)*side-49)/10, 0, 1)*np.clip((yy-192)/48, 0, 1)
-            jaw = np.clip((yy-355)/20, 0, 1)*np.clip((76-abs(xx-285))/18,0,1)
-            mask = Image.fromarray((255*np.maximum(temple, jaw)).astype(np.uint8))
-            fringe = self.views[side][1]
-            self.views[side] = (Image.composite(profile.convert("RGBa"), self.base.convert("RGBa"), mask).convert("RGBA"),
-                                Image.composite(fringe.convert("RGBa"), self.hair.convert("RGBa"), mask).convert("RGBA"))
-        # Концы дужек скрыты боковыми прядями, не пересекают открытое ухо.
-        ImageDraw.Draw(glasses).rectangle((0,60,14,120), fill=0)
-        ImageDraw.Draw(glasses).rectangle((176,60,190,120), fill=0)
-        with Image.open(path / "skin_light.png") as texture:
-            plate = np.asarray(texture.convert("RGBA"))
-            self.base = FaceDepth.paint(self.base, plate)
-            self.views = {side: (FaceDepth.paint(base,plate), hair)
-                          for side,(base,hair) in self.views.items()}
-        self.optics = FaceDepth(glasses, self.hair)
+        from ui import studio
+        self.portrait = studio.Portrait(path, self.mesh)
+        self.base, self.hair = self.portrait.base, Image.new("RGBA", (574,440))
+        self.torso, self.nape = self.portrait.torso, self.portrait.nape
         self.blush = read("shyness_marks/shy").crop((0,0,574,440))
         self.deep = read("shyness_marks/very_shy").crop((0,0,574,440))
         self.arms = load_gestures(path)
@@ -340,6 +242,7 @@ class Rig:
             self.brows[key] = face.crop((195,245,375,edge))
             self.eyes[key] = (face.crop((195,edge,375,345)), edge)
             self.mouths[key] = face.crop((250,355,320,405))
+        self.eyes.update(studio.eyes(path))
         self.last_face = None
         self.face_since = 0
         self.arms.update(split_sleeves(self.torso))
@@ -378,7 +281,8 @@ class Rig:
             if emotion == "wink" and side == 1:
                 blink = 1
             closed = blink > .82
-            strip, edge = self.eyes["blink" if closed else eye]
+            closed_key = "smile" if emotion in ("pleased", "laughing") and "smile" in self.eyes else "blink"
+            strip, edge = self.eyes[closed_key if closed else eye]
             lid = strip.crop((lo,0,lo+90,strip.height))
             if not closed and eye != "happy":
                 mask = self.eye_masks[eye, lo]
@@ -417,10 +321,7 @@ class Rig:
                     d.arc((97-w,y-h+2,93+w,y+h-2), 215, 325, fill="#fff3e8", width=2)
         else:
             face.alpha_composite(self.mouths[mouth], (60,115))
-        return face
-
-    def view(self, p):
-        return (1 if p.turn >= 0 else -1), smooth((abs(p.turn)-.46)/.46)
+        return self.portrait.compose(face, p, eye, brow, mouth, speaking, emotion=="wink")
 
     def render(self, t, p, emotion, hands=(), shy="not shy", speaking=False):
         dt = .033 if self.last_render is None else max(0., min(.15, t-self.last_render))
@@ -440,7 +341,6 @@ class Rig:
             p.lids = max(before, sin(pi*f)**2)
             face = self._face(self.previous_face if f < .5 else emotion, p, speaking)
             p.lids = before
-        face = self.optics.compose(face, p.turn)
         warm = shy != "not shy" or emotion in ("love","embarrassed")
         self.flush += (float(warm)-self.flush)*(1-exp(-dt*(5 if warm else 3)))
         tint = self.deep if shy == "very shy" else self.blush
@@ -452,14 +352,15 @@ class Rig:
                 logging.getLogger(__name__).exception("Переход на CPU")
                 self.mesh.close()
         frame = Image.new("RGBA",(574,640))
-        frame.alpha_composite(transform(self.mesh.render(self.nape, None, p), p.matrix()))
+        a,b,amount = pair(p.turn)
+        back = Image.blend(self.portrait.backs[a],self.portrait.backs[b],amount)
+        frame.alpha_composite(transform(self.mesh.render(back, None, p), p.matrix()))
         for name, matrix in sleeves:
             frame.alpha_composite(transform(self.arms[name], matrix, frame.size))
         frame.alpha_composite(transform(self.torso, torso_matrix), (0,384))
-        side, amount = self.view(p)
-        base, fringe = self.views[side]
-        head = Image.blend(self.base, base, amount)
-        hair = Image.blend(self.hair, fringe, amount)
+        a,b,amount = pair(p.turn)
+        head = Image.blend(self.portrait.cels[a], self.portrait.cels[b], amount)
+        hair = self.hair
         head.alpha_composite(face, (190,240))
         if self.flush > .01:
             tint = tint.copy()

@@ -19,6 +19,16 @@ def ramp(v):
     return v*v*(3-2*v)
 
 
+def pair(turn):
+    # Неравномерный шаг рисунков приводим к равномерному ходу головы.
+    t = float(np.clip((abs(turn)-.055)/.945,0,1))
+    steps = (0.,.11,.22,.33,.45,.57,.72,.86,1.) if turn>0 else (
+             0.,.035,.085,.16,.29,.45,.64,.81,1.)
+    i = min(7, max(0, int(np.searchsorted(steps,t))-1))
+    sign = -1 if turn<0 else 1
+    return sign*i, sign*(i+1), (t-steps[i])/(steps[i+1]-steps[i])
+
+
 class Locks:
     """Три затухающих маятника. Короткий шаг сохраняет устойчивость при потере кадров."""
     def __init__(self):
@@ -60,9 +70,9 @@ class HeadMesh:
         # Деление на исходный масштаб сохраняет их при нулевом угле.
         x = X-285
         z = depth*np.cos(angle)-x*np.sin(angle)
-        ratio = (500.-depth)/(500.-z)
+        ratio = (620.-depth)/(620.-z)
         px = (x*np.cos(angle)+depth*np.sin(angle))*ratio
-        py = (Y-318)*(ratio-1)
+        py = (Y-318)*(ratio-1)*ramp((Y-136)/115)
         return X+(px-x)*self.weight, Y+py*self.weight
 
     def project(self, depth, angle):
@@ -76,7 +86,18 @@ class HeadMesh:
 
     def coordinates(self, p):
         angle = np.deg2rad(22*max(-1., min(1., p.turn)))
-        skin = self.project(self.skull, angle)
+        if hasattr(self, "offsets"):
+            a,b,f = pair(p.turn)
+            dest = X + (1-f)*self.offsets[a] + f*self.offsets[b]
+            skin = GRID.copy()
+            for row, projected in enumerate(dest):
+                skin[row,:,0] = np.interp(X[row], projected, X[row])
+            left,right,bangs = p.locks
+            side = ramp((abs(X-285)-72)/40)
+            skin[:,:,0] -= self.tips*side*(left+(right-left)*self.right)
+            skin[:,:,0] -= .34*bangs*ramp((Y-157)/100)*ramp((302-Y)/40)
+        else:
+            skin = self.project(self.skull, angle)
         skin[:,:,1] -= 5*p.pitch*self.nod + 2.4*p.jaw*self.chin
         hair = self.project(self.fringe, angle)
         left, right, bangs = p.locks
@@ -169,6 +190,7 @@ class GLMesh:
             uniform float turnMix;
             uniform float warmth;
             uniform bool head;
+            uniform bool back;
             in vec2 uv;
             in vec2 strands;
             out vec4 color;
@@ -177,8 +199,8 @@ class GLMesh:
             }
             void main() {
                 color = over(vec4(0),texture(base,uv));
+                if (head || back) color = mix(color,over(vec4(0),texture(sideBase,uv)),turnMix);
                 if (head) {
-                    color = mix(color,over(vec4(0),texture(sideBase,uv)),turnMix);
                     vec2 local = (uv*vec2(574,440)-vec2(190,240))/vec2(190,166);
                     if (all(greaterThanEqual(local,vec2(0))) && all(lessThan(local,vec2(1))))
                         color = over(color,texture(expression,local));
@@ -254,9 +276,14 @@ class GLMesh:
             self.vertices[:,:,2:4] = a / SIZE
             self.vertices[:,:,4:6] = b / SIZE
             self.buf.write(self.vertices.tobytes())
-            self.bind('nape', rig.nape, 0)
+            first,second,amount = pair(pose.turn)
+            self.program['turnMix'].value = amount
+            self.program['back'].value = True
+            self.bind(('back',first),rig.portrait.backs[first],0)
+            self.bind(('back',second),rig.portrait.backs[second],4)
             self.place(rig.nape, pose.matrix())
             self.vao.render()
+            self.program['back'].value = False
             for name, matrix in sleeves:
                 self.bind(name, rig.arms[name], 0)
                 self.place(rig.arms[name], matrix)
@@ -266,11 +293,10 @@ class GLMesh:
             self.flat.render(gl.TRIANGLE_STRIP)
             self.program['head'].value = True
             self.program['warmth'].value = rig.flush
-            self.bind('base', rig.base, 0)
-            side, amount = rig.view(pose)
+            self.bind(('cel',first),rig.portrait.cels[first],0)
             self.program['turnMix'].value = amount
-            self.bind(('base',side), rig.views[side][0], 4)
-            self.bind(('hair',side), rig.views[side][1], 5)
+            self.bind(('cel',second),rig.portrait.cels[second],4)
+            self.bind('hair', rig.hair, 5)
             self.bind('hair', rig.hair, 1)
             self.bind('expression', face, 2)
             self.bind('deep' if tint is rig.deep else 'blush', tint, 3)

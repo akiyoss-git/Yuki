@@ -14,7 +14,7 @@ def load_gestures(path):
             rgba = np.array(atlas.convert("RGBA"))
             rgb = rgba[:,:,:3].astype(np.float32)
             light = np.clip((rgb[:,:,1:2]-145)/80, 0, 1)
-            rgba[:,:,:3] = np.clip(rgb+light*(5,14,16), 0, 255)
+            rgba[:,:,:3] = np.clip(rgb+light*(4,-12,-6), 0, 255)
             atlas = Image.fromarray(rgba)
             width, height = atlas.width//4, atlas.height//2
             for i in range(8):
@@ -36,8 +36,8 @@ def load_gestures(path):
 def split_sleeves(torso):
     layers = {}
     # Граница ткани вдоль бокового шва в локальных координатах корпуса.
-    seam = [(153,79),(158,101),(172,134),(176,150),(170,176),
-            (169,191),(174,219),(184,256)]
+    seam = [(148,79),(156,101),(165,134),(169,150),(163,176),
+            (160,191),(161,219),(171,256)]
     for side, sign in (("right",-1), ("left",1)):
         mask = Image.new("L", torso.size)
         outline = [(0,79),*seam,(0,256)]
@@ -111,7 +111,7 @@ class ArmRig:
             # В середине движения запястье описывает дугу наружу.
             # Одно сглаживание времени, без ускорения при пересечении края окна.
             bend = 1.65*w-.65
-            arc = sign*(28 if close else 38)*4*w*(1-w)
+            arc = sign*(24 if close else 30)*4*w*(1-w)
             forearm = cv2.getRotationMatrix2D((0.,0.), angle, scale)
             forearm[:,0] *= 1.12
             forearm[:,1] *= bend*(1.32 if close else 1.07)
