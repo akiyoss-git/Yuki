@@ -262,8 +262,19 @@ class Rig:
             h = round(1 + (13-4*p.spread)*p.jaw)
             y = 137+round(2*p.jaw)
             if p.viseme in (15, 17, 18, 19):
-                d.rounded_rectangle((95-w,y-3,95+w,y+3), radius=3,
-                                    fill="#fff5ec", outline="#70384b", width=2)
+                # Сомкнутые зубы видны узкой дугой, сходящей на нет у уголков.
+                lip = Image.new("RGBA", (8*(w+2), 48))
+                pen = ImageDraw.Draw(lip)
+                for radius, height, color in ((w, 2.8, "#70384b"), (w-2, 1.15, "#fff5ec")):
+                    points = []
+                    for sign in (-1, 1):
+                        for i in range(-radius, radius+1):
+                            u = sign*i/radius
+                            arc = 1-u*u
+                            points.append((4*(w+2+sign*i), round(24+4*arc*(1+sign*height))))
+                    pen.polygon(points, fill=color)
+                face.alpha_composite(lip.resize((2*w+4, 12), Image.Resampling.LANCZOS),
+                                     (93-w, y-6))
             elif h <= 2:
                 if emotion in ("angry", "annoyed", "sad", "determined"):
                     d.arc((95-w,y-2,95+w,y+4), 195, 345, fill="#532f41", width=2)
