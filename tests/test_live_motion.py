@@ -347,3 +347,16 @@ def test_gesture_keeps_neck_and_opposite_shoulder_fixed(body_rig, mirror):
         if phase <= 11:
             # Speech gestures stay inside the shoulder line at this height.
             assert np.array_equal(frame[160,:,3] > 128, rest[160,:,3] > 128), key
+
+
+def test_opening_fingers_do_not_leave_translucent_trails(body_rig):
+    # The raised hand is above the sleeve. A second translucent thumb
+    # inflates the soft contour relative to both neighbouring drawings.
+    def soft_pixels(step):
+        alpha = np.asarray(body_rig.frames[step])[60:200, 340:465, 3]
+        return np.count_nonzero((alpha > 40) & (alpha < 210))
+
+    for start in range(12*4, 19*4, 4):
+        bound = 1.2*max(soft_pixels(start), soft_pixels(start+4))
+        for step in range(start+1, start+4):
+            assert soft_pixels(step) <= bound, step

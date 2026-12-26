@@ -86,7 +86,7 @@ class ArmRig:
         hand = cv2.GaussianBlur(edge.astype(np.float32), (5,5), .85)
         weight = hand
         weight[:320] = np.maximum(hand[:320], self.sleeve)
-        weight[320:,385:] = np.clip((x[320:,385:]-385)/32,0,1)
+        weight[320:] = np.maximum(hand[320:], self.sleeve[-1])
         # Premultiply only the coverage, so transparent fabric cannot
         # bleed into a moving fingertip.
         return np.rint(source*weight[...,None]).astype(np.uint8)
@@ -111,11 +111,53 @@ class ArmRig:
             value = cv2.cvtColor(crop, cv2.COLOR_RGBA2GRAY)//3 + 165*skin
             gray.append(value.astype(np.uint8))
         return {i: (tracker.calc(a, b, None), tracker.calc(b, a, None))
-                for i, (a, b) in enumerate(zip(gray, gray[1:]), 1) if i >= 3}
+                for i, (a, b) in enumerate(zip(gray, gray[1:]), 1) if i >= 3 and not 8 <= i <= 11}
 
     travel = ((0,0), (0,0), (0,0), (6,-10), (-20,-15), (-11,-18), (-10,-26),
               (3,-31), (-2,-43), (1,-46), (8,-26), (31,-15), (22,-19),
               (-5,-5), (-2,-8), (0,-7), (0,-8), (0,-11), (0,-8))
+
+    # Landmarks in the hand detail crop (270, 60): four fingertips,
+    # thumb, knuckles and the two edges of the wrist. The thumb emerges
+    # from behind the index finger as the palm turns toward the viewer.
+    landmarks = (
+        [(21,232),(28,254),(38,266),(53,277),(66,272),(49,213),(69,240),(94,234),(84,277)],
+        [(21,190),(26,211),(32,223),(49,230),(64,224),(51,170),(74,196),(98,179),(103,226)],
+        [(26,137),(21,151),(27,167),(40,179),(58,174),(54,120),(75,146),(103,136),(109,187)],
+        [(44,108),(29,131),(34,144),(47,155),(66,145),(63,94),(84,121),(108,116),(116,167)],
+        [(66,87),(63,105),(70,122),(85,138),(101,136),(91,81),(105,106),(133,101),(131,154)],
+        [(98,79),(96,83),(108,88),(120,103),(111,101),(123,64),(144,89),(177,134),(136,161)],
+        [(101,70),(96,78),(118,80),(132,99),(89,96),(125,58),(154,85),(180,149),(133,169)],
+        [(102,56),(113,61),(129,72),(138,96),(88,94),(130,52),(158,83),(179,158),(130,173)],
+        [(111,48),(129,45),(146,58),(163,87),(86,95),(133,71),(161,84),(179,166),(126,178)],
+        [(114,39),(137,34),(154,48),(177,81),(84,89),(135,67),(159,85),(180,164),(126,177)],
+        [(117,31),(141,24),(161,37),(181,65),(83,87),(134,65),(160,84),(177,161),(124,175)],
+        [(122,22),(143,16),(161,28),(178,56),(85,76),(130,59),(159,78),(172,154),(119,164)],
+    )
+
+    def _finger_motion(self, i, f):
+        # Interpolate local translations instead of extrapolating joint
+        # rotations into the cuff. A convex average bounds the displacement
+        # even where a hidden fingertip appears during the turn.
+        start, end = np.asarray(self.landmarks[i-8:i-6], np.float32)
+        delta = end-start
+        points = start+delta*f+np.array((30,20), np.float32)
+        grid = self.grid[::4,::4]+1.5
+        d2 = ((grid[..., None, :]-points)**2).sum(axis=-1)
+        weights = 1/(d2+24**2)**2
+        motion = (weights@delta)/weights.sum(axis=-1, keepdims=True)
+        motion = cv2.resize(motion.astype(np.float32), None, fx=4, fy=4)
+        x, y = self.grid.transpose(2,0,1)
+        wrist = points[-2:].mean(axis=0)
+        # Fade into sleeve flow beyond the wrist, along the forearm.
+        axis = wrist-points[:4].mean(axis=0)
+        axis /= np.linalg.norm(axis)
+        along = (x-wrist[0])*axis[0]+(y-wrist[1])*axis[1]
+        follow = np.clip((40-along)/47,0,1)*np.clip((225-x)/32,0,1)
+        if i <= 11:
+            follow = np.clip((235-x)/122,0,1)
+        follow *= np.clip((132-np.abs(y-points[:5,1].mean()))/45,0,1)
+        return motion[:y.shape[0],:y.shape[1]], follow[...,None]
 
     def _sample(self, phase):
         i = int(phase)
@@ -125,18 +167,30 @@ class ArmRig:
         if i < 3:
             return Image.blend(self.cels[i], self.cels[i+1], f)
         # Match the silhouettes before mixing to avoid a second translucent hand.
-        a, b = self.motion[i]
-        # Sample each flow at the limb's estimated position in its source.
-        dx, dy = self.travel[i]
-        offset = np.array([dx,dy],np.float32)
-        a = cv2.remap(a, self.grid-f*offset, None, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
-        b = cv2.remap(b, self.grid+(1-f)*offset, None, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
-        if 6 <= i <= 12:
+        if not 8 <= i <= 11:
+            a, b = self.motion[i]
+            # Sample each flow at the limb's estimated position in its source.
+            dx, dy = self.travel[i]
+            offset = np.array([dx,dy],np.float32)
+            a = cv2.remap(a, self.grid-f*offset, None, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+            b = cv2.remap(b, self.grid+(1-f)*offset, None, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+        if i >= 8:
+            motion, follow = self._finger_motion(i, f)
+            if i <= 11:
+                # The cuff is stationary relative to the upper arm. Taper
+                # wrist travel to zero there instead of tracking shirt folds.
+                a = motion*follow
+                b = -a
+                follow = np.clip((235-self.grid[:,:,0])/30,0,1)[...,None]
+            else:
+                a = a*(1-follow)+motion*follow
+                b = b*(1-follow)-motion*follow
+        elif i >= 6:
             # At the tie the moving hand covers fabric and uncovers it on
             # the other side. Follow the fingers, then feather into the sleeve.
             x, y = self.grid.transpose(2,0,1)
-            ridge = (320, 291, 259, 218, 172, 146, 130)[i-6] + f*dy
-            slope = (0., .12, .28, .52, .66, .72, .72)[i-6]
+            ridge = (320, 291)[i-6] + f*dy
+            slope = (0., .12)[i-6]
             distance = y-ridge-slope*(x-90).clip(0,125)
             hand = np.clip((210-x)/57,0,1)
             follow = (hand*np.clip((104-abs(distance))/32,0,1))[...,None]
@@ -146,7 +200,7 @@ class ArmRig:
         second = cv2.remap(self.sources[i+1][40:,240:], self.grid-(1-f)*b, None, cv2.INTER_LINEAR)
         body = Image.blend(self.cels[i], self.cels[i+1], f)
         mixed = cv2.addWeighted(first, 1-f, second, f, 0)
-        if 6 <= i <= 12:
+        if i >= 6:
             # At finger gaps use one sharp outline. Cross-fading two different
             # silhouettes makes the tie show through the palm.
             near = first if f < .5 else second
@@ -165,7 +219,8 @@ class ArmRig:
             # Replace only the active sleeve and the pixels covered by
             # the limb. Never mirror the neck, shirt or opposite shoulder.
             weight = min(1., phase/3)
-            coverage = np.maximum(self.sleeve, arm[:,:,3].astype(np.float32)/255)
+            coverage = arm[:,:,3].astype(np.float32)/255
+            coverage[:,430:] = np.maximum(self.sleeve[:,430:], coverage[:,430:])
             if mirror:
                 arm = cv2.flip(arm[:,:570], 1)
                 coverage = cv2.flip(coverage[:,:570], 1)
