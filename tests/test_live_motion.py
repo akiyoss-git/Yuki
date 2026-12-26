@@ -360,3 +360,20 @@ def test_opening_fingers_do_not_leave_translucent_trails(body_rig):
         bound = 1.2*max(soft_pixels(start), soft_pixels(start+4))
         for step in range(start+1, start+4):
             assert soft_pixels(step) <= bound, step
+
+
+@pytest.mark.parametrize("rate", [24, 30])
+@pytest.mark.parametrize("side,index", [("left", 1), ("right", 0)])
+def test_visible_finger_frames_are_never_skipped(body_rig, rate, side, index):
+    for stop in (11, 14, 19):
+        body_rig.phase = [0., 0.]
+        phases = []
+        for tick in range(90):
+            key = body_rig.pose(.06 if tick == 31 else 1/rate, (side+"_towards",))
+            phases.append(key[index])
+            if phases[-1] >= stop:
+                break
+        assert [p for p in phases if p >= 6] == list(np.arange(6, stop+.25, .25))
+        down = [body_rig.pose(1/rate, ())[index] for _ in range(90)]
+        assert [p for p in down if p >= 6] == list(np.arange(stop-.25, 5.75, -.25))
+        assert down[-1] == 0

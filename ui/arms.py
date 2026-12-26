@@ -42,8 +42,12 @@ class ArmRig:
         self.grid = np.indices((366,334), dtype=np.float32)[::-1].transpose(1,2,0).copy()
         # Prepare fractional cels once. Optical flow must stay out of the
         # 33 ms render budget, including the very first spoken phrase.
+        self.refine = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM)
+        self.refine.setFinestScale(1)
+        # The thumb first separates from the palm in this drawing.
+        self.turn = self._arm(self.register(sheets["open"][:418,418:836]), 13)
         self.frames = [self._sample(i/4) for i in range(4*len(self.sequence)+1)]
-        del self.sources, self.grid, self.motion, self.cels
+        del self.turn, self.refine, self.sources, self.grid, self.motion, self.cels
         self.frame = lru_cache(maxsize=24)(self._frame)
 
     def register(self, cell):
@@ -144,7 +148,7 @@ class ArmRig:
         points = start+delta*f+np.array((30,20), np.float32)
         grid = self.grid[::4,::4]+1.5
         d2 = ((grid[..., None, :]-points)**2).sum(axis=-1)
-        weights = 1/(d2+24**2)**2
+        weights = 1/(d2+15**2)**2
         motion = (weights@delta)/weights.sum(axis=-1, keepdims=True)
         motion = cv2.resize(motion.astype(np.float32), None, fx=4, fy=4)
         x, y = self.grid.transpose(2,0,1)
@@ -158,6 +162,27 @@ class ArmRig:
             follow = np.clip((235-x)/122,0,1)
         follow *= np.clip((132-np.abs(y-points[:5,1].mean()))/45,0,1)
         return motion[:y.shape[0],:y.shape[1]], follow[...,None]
+
+    @staticmethod
+    def _outline(first, second, f):
+        # A continuous zero crossing keeps the gap between fingers open
+        # without dissolving one silhouette into another.
+        def distance(alpha):
+            inside = (alpha >= 128).astype(np.uint8)
+            return (cv2.distanceTransform(inside, cv2.DIST_L2, 5)
+                    - cv2.distanceTransform(1-inside, cv2.DIST_L2, 5))
+
+        da, db = distance(first[:,:,3]), distance(second[:,:,3])
+        field = cv2.addWeighted(da, 1-f, db, f, 0)
+        alpha = np.clip(.5 + field*.4, 0, 1)
+        alpha = cv2.GaussianBlur(alpha, (5,5), .69)
+        # Favour the interior of a finger over an old outline that has
+        # moved inside the new silhouette. Keep genuine crease shading.
+        wa = (1-f)**2*np.clip(da+1, .05, 5)**2
+        wb = f**2*np.clip(db+1, .05, 5)**2
+        colour = first*wa[...,None]+second*wb[...,None]
+        colour *= (255*alpha/np.maximum(colour[:,:,3], .01))[...,None]
+        return np.clip(colour, 0, 255)
 
     def _sample(self, phase):
         i = int(phase)
@@ -196,15 +221,39 @@ class ArmRig:
             follow = (hand*np.clip((104-abs(distance))/32,0,1))[...,None]
             a = a*(1-follow)+offset*follow
             b = b*(1-follow)-offset*follow
-        first = cv2.remap(self.sources[i][40:,240:], self.grid-f*a, None, cv2.INTER_LINEAR)
-        second = cv2.remap(self.sources[i+1][40:,240:], self.grid-(1-f)*b, None, cv2.INTER_LINEAR)
+        src, dst = self.sources[i:i+2]
+        if i == 12:
+            if f == .75:
+                return Image.fromarray(self.turn[:320])
+            dst = self.turn
+            f /= .75
+            a = follow*np.array((24,-9), np.float32)
+            b = -a
+        first = cv2.remap(src[40:,240:], self.grid-f*a, None, cv2.INTER_LINEAR)
+        second = cv2.remap(dst[40:,240:], self.grid-(1-f)*b, None, cv2.INTER_LINEAR)
         body = Image.blend(self.cels[i], self.cels[i+1], f)
         mixed = cv2.addWeighted(first, 1-f, second, f, 0)
         if i >= 6:
-            # At finger gaps use one sharp outline. Cross-fading two different
-            # silhouettes makes the tie show through the palm.
-            near = first if f < .5 else second
-            mixed = (mixed*(1-follow)+near*follow).astype(np.uint8)
+            # Resolve residual motion at the finger gaps after the large
+            # wrist translation, where a single flow estimate misses tips.
+            if i >= 8:
+                def detail(layer):
+                    gray = cv2.cvtColor(layer, cv2.COLOR_RGBA2GRAY)
+                    return cv2.addWeighted(gray, .6, layer[:,:,3], .4, 0)
+                ga, gb = detail(first), detail(second)
+                ab = cv2.GaussianBlur(self.refine.calc(ga, gb, None), (21,21), 5)
+                ba = cv2.GaussianBlur(self.refine.calc(gb, ga, None), (21,21), 5)
+                first = cv2.remap(first, self.grid-f*ab, None, cv2.INTER_LINEAR)
+                second = cv2.remap(second, self.grid-(1-f)*ba, None, cv2.INTER_LINEAR)
+            outline = self._outline(first, second, f)
+            if 8 <= i <= 11:
+                # The sleeve has fractional coverage at its inner seam.
+                # Preserve it instead of treating it as a finger edge.
+                x, y = self.grid.transpose(2,0,1)
+                hand_y = self.landmarks[i-8][0][1]+20+f*self.travel[i][1]
+                fabric = np.clip((x-140)/32,0,1)*np.clip((hand_y+50-y)/35,0,1)
+                follow *= 1-fabric[...,None]
+            mixed = (mixed*(1-follow)+outline*follow).astype(np.uint8)
         body.paste(Image.fromarray(mixed), (240,40))
         return body
 
@@ -239,8 +288,11 @@ class ArmRig:
                 goal = min(goal, 10 if side+"_towards" in hands else 11)
             delta = goal-self.phase[i]
             # Faster below the crop, slow down on approach and on release.
-            speed = 19 if self.phase[i] < 5 else 10
+            speed = 19 if self.phase[i] < 5 else 7.5
             speed = min(speed, 4+5*abs(delta))
             step = min(dt, .065)*speed
+            # At 24 Hz or after a late tick, do not skip a visible finger cel.
+            if self.phase[i] >= 5:
+                step = min(.25, step)
             self.phase[i] += max(-step, min(step, delta))
         return tuple(round(f*4)/4 for f in self.phase)
