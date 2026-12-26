@@ -39,9 +39,7 @@ VENV_SITE = ROOT / "venv" / "Lib" / "site-packages"
 APP_PACKAGES = ["core", "services", "mixins", "ui", "server", "client"]
 APP_MODULES  = [
     "config.py",
-    "backend.py",
-    "frontend.py",
-    "app_combined.py",
+    "main.py",
     "configurer.py",
     "mod_manager_app.py",
 ]
@@ -176,7 +174,7 @@ def step_copy_assets():
         if not src.exists():
             print(f"  SKIP (not found): {src_name}/")
             return
-        shutil.copytree(src, dest)
+        shutil.copytree(src, dest, ignore=shutil.ignore_patterns(".topics.json", ".topics.tmp"))
         print(f"  {src_name}/ -> {dest_name or src_name}/")
 
     def _copy_file(src_name: str, dest_name: str | None = None):

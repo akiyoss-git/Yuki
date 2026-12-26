@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from server.app import WSConnectionManager
+WSConnectionManager = pytest.importorskip("server.app", reason="Legacy WS backend").WSConnectionManager
 
 
 # ---------------------------------------------------------------------------

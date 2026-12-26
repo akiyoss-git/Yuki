@@ -267,9 +267,8 @@ class ModAPI:
                 api.register_touch_zone(0, 70, on_ear)
         """
         self._app._mod_touch_zones.append((y_start, y_end, on_tick))
-        # Оповещаем фронтенд об обновлении зон через WS
-        try:
-            from server.app import broadcast
+        broadcast = getattr(self._app, "_broadcast", None)
+        if broadcast:
             zones = self._app._mod_touch_zones
             broadcast({
                 "type": "touch_zones",
@@ -278,8 +277,6 @@ class ModAPI:
                     for i, (ys, ye, _) in enumerate(zones)
                 ],
             })
-        except Exception:
-            pass
 
     # -- Scheduling ------------------------------------------------------------
 
